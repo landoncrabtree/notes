@@ -107,22 +107,20 @@ I wanted to see what KTuner was sending over the network, so I started with `Sup
 
 For each byte, KTuner XORs the plaintext with the previous ciphertext byte. It then goes through the key one byte at a time, alternating between addition and XOR. To decrypt, we work backwards through the key, subtracting where KTuner added, then XOR with the previous ciphertext byte.
 
-One thing that threw me off was a 128-byte encrypted response to the login request. How much data does the server need to send back to tell us we logged in?
+Here's what the login exchange looked like in my capture. The third diagram shows the other reply format I found in `SuperSock`.
+
+![[ktuner-frames.png]]
+
+The length is big endian and counts everything after the first byte. So, for the request we have `0xB4 - 3 = 177` bytes of ciphertext. The reply skips the request type, so we get `0x82 - 2 = 128` bytes.
+
+How much data does the server need to send back to tell us we logged in? Once we decrypt the reply, we get this.
 
 ```text
-On the wire (hex)
-  PC → Server   5A | Request type (1 B) | Length (2 B) | Ciphertext
-  Server → PC   5A | 00 82                       | Ciphertext (128 B)
-
-Inside that 128-byte reply
-  Random (3 B) | 5A | Random (33 B) | Login result (3 B) | Random (88 B)
-                                      Family | Opcode | Status
-
-Plaintext response
-  Server → PC   5B | Length (2 B) | Message
+Random (3 B) | 5A | Random (33 B) | Login result (3 B) | Random (88 B)
+                                    Family | Opcode | Status
 ```
 
-Three bytes. The first `5A` tells us the frame is encrypted. The second one is a marker KTuner checks after decryption. The length is big endian and counts everything after the first byte, so `00 82` is 130 bytes including the two bytes we just read.
+Three bytes. KTuner checks the second `5A` and skips ahead to byte 37 of the decrypted data to read the result.
 
 The HTTP lookup is plaintext. Once KTuner switches to its own TCP protocol, the requests I saw used `5A`. The reply handler also accepts `5B` and reads the message directly after the length.
 
