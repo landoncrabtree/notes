@@ -9,12 +9,17 @@ import { rm } from "fs/promises"
 import chokidar from "chokidar"
 import prettyBytes from "pretty-bytes"
 import { execSync, spawnSync } from "child_process"
+import { pathToFileURL } from "url"
 import http from "http"
 import serveHandler from "serve-handler"
 import { WebSocketServer } from "ws"
 import { randomUUID } from "crypto"
 import { Mutex } from "async-mutex"
 import { CreateArgv } from "./args.js"
+import { describeQuartzCheckout } from "./compat.js"
+import { git } from "./subprocess.js"
+import { prestartWorkerPool } from "./build-threads.js"
+import { availableParallelism } from "os"
 import { globby } from "globby"
 import {
   exitIfCancel,
@@ -22,6 +27,7 @@ import {
   gitPull,
   popContentFolder,
   stashContentFolder,
+  symlinkOrCopy,
 } from "./helpers.js"
 import {
   handlePluginRestore,
@@ -34,8 +40,8 @@ import {
   createConfigFromTemplate,
   readPluginsJson,
   writePluginsJson,
-  extractPluginName,
   updateGlobalConfig,
+  extendedConfigFiles,
   LOCKFILE_PATH,
 } from "./plugin-data.js"
 import {
@@ -144,6 +150,11 @@ export async function handleCreate(argv) {
             label: "Blog",
             hint: "recent notes and comments enabled for blogging",
           },
+          {
+            value: "docs",
+            label: "Documentation",
+            hint: "sidebars scroll with the page, for long navigation and tables of contents",
+          },
         ],
       }),
     )
@@ -210,7 +221,7 @@ export async function handleCreate(argv) {
         preserveTimestamps: true,
       })
     } else if (setupStrategy === "symlink") {
-      await fs.promises.symlink(originalFolder, contentFolder, "dir")
+      await symlinkOrCopy(originalFolder, contentFolder)
     }
   } else if (setupStrategy === "new") {
     await fs.promises.writeFile(
@@ -282,19 +293,18 @@ See the [documentation](https://quartz.jzhao.xyz) for how to get started.
     console.log(styleText("green", "Created quartz.config.yaml from defaults"))
   }
 
-  // Update markdownLinkResolution in the crawl-links plugin options via YAML config
+  // Link resolution is built into Quartz (configuration.links)
   const json = readPluginsJson()
-  if (json?.plugins) {
-    const crawlLinksIndex = json.plugins.findIndex(
-      (p) => extractPluginName(p.source) === "crawl-links",
-    )
-    if (crawlLinksIndex !== -1) {
-      json.plugins[crawlLinksIndex].options = {
-        ...json.plugins[crawlLinksIndex].options,
-        markdownLinkResolution: linkResolutionStrategy,
-      }
-      writePluginsJson(json)
+  if (json) {
+    const links =
+      json.configuration?.links && typeof json.configuration.links === "object"
+        ? json.configuration.links
+        : {}
+    json.configuration = {
+      ...json.configuration,
+      links: { ...links, markdownLinkResolution: linkResolutionStrategy },
     }
+    writePluginsJson(json)
   }
 
   // Update baseUrl in configuration
@@ -304,9 +314,7 @@ See the [documentation](https://quartz.jzhao.xyz) for how to get started.
   await handlePluginResolve()
 
   // setup remote
-  execSync(`git remote show upstream || git remote add upstream ${QUARTZ_SOURCE_REPO}`, {
-    stdio: "ignore",
-  })
+  ensureUpstreamRemote()
 
   outro(`You're all set! Not sure what to do next? Try:
   • Customizing Quartz a bit more by editing \`quartz.config.yaml\`
@@ -320,11 +328,42 @@ See the [documentation](https://quartz.jzhao.xyz) for how to get started.
  * @param {*} argv arguments for `build`
  */
 export async function handleBuild(argv) {
+  if (argv.concurrency !== undefined && argv.concurrency < 1) {
+    console.error("Concurrency must be at least 1")
+    process.exit(1)
+  }
+
+  if (argv.offline && argv.serve) {
+    console.error(
+      "--offline builds a site to open from disk, and --serve serves one over HTTP: use one of them",
+    )
+    process.exit(1)
+  }
+  // the configuration loads with the build, before it sees argv: the capability check reads this
+  // (offline builds have no SPA navigation, popovers or prefetching)
+  if (argv.offline) process.env.QUARTZ_OFFLINE_BUILD = "1"
+
   if (argv.serve) {
     argv.watch = true
   }
 
-  console.log(`\n${styleText(["bgGreen", "black"], ` Quartz v${version} `)} \n`)
+  // Let `--config <path>` override the default ./quartz.config.yaml. Passed down
+  // via env so it reaches the esbuild-bundled build code and worker threads.
+  if (argv.config) {
+    const resolved = path.resolve(argv.config)
+    if (!fs.existsSync(resolved)) {
+      console.error(`Config file not found: ${resolved}`)
+      process.exit(1)
+    }
+    process.env.QUARTZ_CONFIG_PATH = resolved
+  }
+
+  // " Quartz v5.1.0 " for a release checkout, plus `git describe` (e.g. v5.1.0-3-g1a2b3c4-dirty) otherwise
+  const checkout = describeQuartzCheckout()
+  const describe = checkout.describe && checkout.describe !== `v${version}` ? checkout.describe : ""
+  console.log(
+    `\n${styleText(["bgGreen", "black"], ` Quartz v${version} `)} ${describe ? styleText("gray", describe) : ""}\n`,
+  )
   const ctx = await esbuild.context({
     entryPoints: [fp],
     outfile: cacheFile,
@@ -408,9 +447,19 @@ export async function handleBuild(argv) {
       await cleanupBuild()
     }
 
+    // the first build's worker threads start loading the config and plugins now, alongside the
+    // main thread (the build claims them; on failure it starts its own)
+    const prestart = cleanupBuild
+      ? undefined
+      : prestartWorkerPool(argv.directory, argv.concurrency, availableParallelism()).catch(() => {})
+
     const result = await ctx.rebuild().catch((err) => {
-      console.error(`${styleText("red", "Couldn't parse Quartz configuration:")} ${fp}`)
+      console.error(
+        `${styleText("red", "Failed to build Quartz.")} Check for syntax errors in your configuration or plugins.`,
+      )
       console.log(`Reason: ${styleText("gray", err.message ?? String(err))}`)
+      // stop esbuild's child process first: it shares our stderr and outlives us otherwise
+      void esbuild.stop()
       process.exit(1)
     })
     release()
@@ -431,6 +480,7 @@ export async function handleBuild(argv) {
     const { default: buildQuartz } = await import(`../../${cacheFile}?update=${randomUUID()}`)
     // ^ this import is relative, so base "cacheFile" path can't be used
 
+    await prestart
     cleanupBuild = await buildQuartz(argv, buildMutex, clientRefresh)
     clientRefresh()
   }
@@ -545,8 +595,26 @@ export async function handleBuild(argv) {
       return serve()
     })
 
+    server.on("error", (err) => {
+      if (err.code === "EADDRINUSE") {
+        console.error(
+          `Port ${argv.port} is already in use. Try a different port with --port <number>`,
+        )
+        process.exit(1)
+      }
+      throw err
+    })
     server.listen(argv.port)
     const wss = new WebSocketServer({ port: argv.wsPort })
+    wss.on("error", (err) => {
+      if (err.code === "EADDRINUSE") {
+        console.error(
+          `WebSocket port ${argv.wsPort} is already in use. Try a different port with --wsPort <number>`,
+        )
+        process.exit(1)
+      }
+      throw err
+    })
     wss.on("connection", (ws) => connections.push(ws))
     console.log(
       styleText(
@@ -567,14 +635,32 @@ export async function handleBuild(argv) {
       "**/*.tsx",
       "**/*.scss",
       "package.json",
+      "quartz.config.yaml",
+      "quartz.config.default.yaml",
     ])
-    chokidar
-      .watch(paths, { ignoreInitial: true })
-      .on("add", () => build(clientRefresh))
-      .on("change", () => build(clientRefresh))
-      .on("unlink", () => build(clientRefresh))
+    const extraWatch = process.env.QUARTZ_CONFIG_PATH ? [process.env.QUARTZ_CONFIG_PATH] : []
+    // local files the config extends (and the files they extend); looked up again after each
+    // change, so a newly added base is watched too
+    const watcher = chokidar.watch([...paths, ...extraWatch, ...(await extendedConfigFiles())], {
+      ignoreInitial: true,
+    })
+    const rebuild = async () => {
+      await build(clientRefresh)
+      const bases = await extendedConfigFiles()
+      if (bases.length > 0) watcher.add(bases)
+    }
+    watcher.on("add", rebuild).on("change", rebuild).on("unlink", rebuild)
 
     console.log(styleText("gray", "hint: exit with ctrl+c"))
+  }
+}
+
+/** Add the `upstream` remote (the official Quartz repository) unless it exists. */
+function ensureUpstreamRemote() {
+  try {
+    git(["remote", "get-url", UPSTREAM_NAME])
+  } catch {
+    git(["remote", "add", UPSTREAM_NAME, QUARTZ_SOURCE_REPO])
   }
 }
 
@@ -586,8 +672,9 @@ export async function handleBuild(argv) {
 export async function handleUpgrade(argv) {
   const contentFolder = resolveContentPath(argv.directory)
   console.log(`\n${styleText(["bgGreen", "black"], ` Quartz v${version} `)} \n`)
+  const fromCommit = describeQuartzCheckout().commit
   console.log("Backing up your content")
-  execSync(`git remote show upstream || git remote add upstream ${QUARTZ_SOURCE_REPO}`)
+  ensureUpstreamRemote()
   await stashContentFolder(contentFolder)
 
   const lockfileBackup = LOCKFILE_PATH + ".bak"
@@ -608,7 +695,7 @@ export async function handleUpgrade(argv) {
     if (hasLockfile) {
       try {
         fs.copyFileSync(lockfileBackup, LOCKFILE_PATH)
-        execSync(`git add ${LOCKFILE_PATH}`)
+        git(["add", "--", LOCKFILE_PATH])
         const remaining = execSync("git diff --name-only --diff-filter=U", {
           encoding: "utf-8",
         }).trim()
@@ -623,7 +710,10 @@ export async function handleUpgrade(argv) {
     }
 
     if (!pullOk) {
-      console.log(styleText("red", "An error occurred above while pulling updates."))
+      console.log(
+        styleText("red", "An error occurred while pulling updates.") +
+          "\nCheck your network connection and git credentials. If you see merge conflicts, resolve them manually and run `npx quartz sync --no-pull`.",
+      )
       await popContentFolder(contentFolder)
       if (fs.existsSync(lockfileBackup)) fs.unlinkSync(lockfileBackup)
       return
@@ -636,15 +726,6 @@ export async function handleUpgrade(argv) {
   }
 
   await popContentFolder(contentFolder)
-
-  // Read the new version after pulling
-  const newPkg = JSON.parse(fs.readFileSync("./package.json").toString())
-  const newVersion = newPkg.version
-  if (newVersion !== version) {
-    console.log(styleText("cyan", `Upgraded Quartz: v${version} → v${newVersion}`))
-  } else {
-    console.log(styleText("gray", `Quartz is already up to date (v${version})`))
-  }
 
   console.log("Ensuring dependencies are up to date")
 
@@ -669,14 +750,41 @@ export async function handleUpgrade(argv) {
   if (res.status === 0) {
     console.log(styleText("green", "Dependencies updated!"))
   } else {
-    console.log(styleText("red", "An error occurred above while installing dependencies."))
+    console.log(
+      styleText("red", "An error occurred while installing dependencies.") +
+        "\nTry running `npm install` manually to see detailed errors.",
+    )
   }
 
-  console.log("Restoring plugins from lockfile...")
-  await handlePluginRestore()
-
-  console.log("Checking plugin compatibility...")
-  await handlePluginCheck()
+  // Finish with the *new* code (release notes, plugin restore, doctor) — see cli/upgrade.js.
+  // This process is still running the Quartz that was checked out before the pull.
+  const finishScript = path.resolve("quartz/cli/upgrade.js")
+  if (fs.existsSync(finishScript)) {
+    const script =
+      `import(${JSON.stringify(pathToFileURL(finishScript).href)})` +
+      `.then((m) => m.finishUpgrade(${JSON.stringify({ fromVersion: version, fromCommit })}))` +
+      `.catch((err) => { console.error(err); process.exitCode = 1 })`
+    const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      stdio: "inherit",
+      timeout: 15 * 60 * 1000,
+    })
+    if (res.status !== 0) {
+      console.log(
+        styleText("yellow", "Some checks reported problems (see above).") +
+          " Run `npx quartz plugin doctor` after fixing them.",
+      )
+      process.exitCode = 1
+      return
+    }
+  } else {
+    // Upgraded to a Quartz without cli/upgrade.js (e.g. a downgrade): use this version's steps.
+    const newVersion = JSON.parse(fs.readFileSync("./package.json").toString()).version
+    console.log(styleText("cyan", `Quartz v${version} → v${newVersion}`))
+    console.log("Restoring plugins from lockfile...")
+    await handlePluginRestore()
+    console.log("Checking plugin compatibility...")
+    await handlePluginCheck()
+  }
 
   console.log(styleText("green", "Done!"))
 }
@@ -688,6 +796,14 @@ export async function handleUpgrade(argv) {
 export async function handleRestore(argv) {
   const contentFolder = resolveContentPath(argv.directory)
   await popContentFolder(contentFolder)
+}
+
+async function isSymlink(fp) {
+  try {
+    return (await fs.promises.lstat(fp)).isSymbolicLink()
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -729,7 +845,12 @@ export async function handleSync(argv) {
     }
   }
 
-  await stashContentFolder(contentFolder)
+  // A content folder that links elsewhere (an Obsidian vault) is set aside while pulling and put
+  // back afterwards: the pull writes the committed notes in its place. A real folder stays, so
+  // the notes the pull brings in (from another computer) are kept; `git pull --autostash` keeps
+  // uncommitted changes.
+  const setAside = await isSymlink(contentFolder)
+  if (setAside) await stashContentFolder(contentFolder)
 
   if (argv.pull) {
     console.log(
@@ -738,13 +859,16 @@ export async function handleSync(argv) {
     try {
       gitPull(ORIGIN_NAME, QUARTZ_SOURCE_BRANCH)
     } catch {
-      console.log(styleText("red", "An error occurred above while pulling updates."))
-      await popContentFolder(contentFolder)
+      console.log(
+        styleText("red", "An error occurred while pulling updates from your repository.") +
+          "\nCheck your network connection and git credentials.",
+      )
+      if (setAside) await popContentFolder(contentFolder)
       return
     }
   }
 
-  await popContentFolder(contentFolder)
+  if (setAside) await popContentFolder(contentFolder)
   if (argv.push) {
     console.log("Pushing your changes")
     const currentBranch = execSync("git rev-parse --abbrev-ref HEAD").toString().trim()
@@ -753,7 +877,8 @@ export async function handleSync(argv) {
     })
     if (res.status !== 0) {
       console.log(
-        styleText("red", `An error occurred above while pushing to remote ${ORIGIN_NAME}.`),
+        styleText("red", `An error occurred while pushing to remote ${ORIGIN_NAME}.`) +
+          "\nCheck that you have push access to the remote repository.",
       )
       return
     }
