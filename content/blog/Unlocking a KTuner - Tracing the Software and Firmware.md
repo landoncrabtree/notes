@@ -103,11 +103,64 @@ Once you plug the unit into the car, KTuner asks you to add it to your account. 
 
 I wanted to see what KTuner was sending over the network, so I started with `SuperSock`.
 
-`SuperSock` fetches an address from `/gaddress` and opens a TCP connection. The traffic uses a custom feedback cipher with a hardcoded eight-byte key. Each byte depends on the previous ciphertext byte, so a single corrupted byte affects two bytes of plaintext. The USB protocol uses the same type of cipher with separate keys.
+`SuperSock` gets the server address from `/gaddress` and opens a TCP connection. KTuner uses its own protocol over TCP. Requests are encrypted and the server can respond with either an encrypted or a plaintext message.
 
-For each byte, KTuner XORs the plaintext with the previous ciphertext byte. It then goes through the key one byte at a time, alternating between addition and XOR. To decrypt, we work backwards through the key, subtracting where KTuner added, then XOR with the previous ciphertext byte.
+**Encrypted request**
 
-Here's what the login exchange looked like in my capture. The third diagram shows the other reply format I found in `SuperSock`.
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 32
+    bitWidth: 26
+    rowHeight: 48
+---
+packet-beta
+0-7: "5A (1 B)"
+8-15: "Request type (1 B)"
+16-31: "Length (2 B)"
+32-63: "Ciphertext (length − 3 bytes) …"
+```
+
+**Encrypted response**
+
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 32
+    bitWidth: 26
+    rowHeight: 48
+---
+packet-beta
+0-7: "5A (1 B)"
+8-23: "Length (2 B)"
+24-31: "Ciphertext …"
+```
+
+**Plaintext response**
+
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 32
+    bitWidth: 26
+    rowHeight: 48
+---
+packet-beta
+0-7: "5B (1 B)"
+8-23: "Length (2 B)"
+24-31: "Message …"
+```
+
+The first byte tells us which format we're looking at. `5A` is encrypted and `5B` is plaintext. Only requests have a request type. The two-byte length is big endian and counts everything after the first byte. So, for a request we subtract 3 to get the ciphertext size. For either response we subtract 2.
+
+Each row is 32 bits wide. The last field continues past the end of the diagram.
+
+### A Login Exchange
+
+Here's what I saw when KTuner logged in.
 
 **Login request**
 
@@ -142,25 +195,7 @@ packet-beta
 24-31: "Ciphertext (128 B) …"
 ```
 
-**Plaintext reply**
-
-```mermaid
----
-config:
-  packet:
-    bitsPerRow: 32
-    bitWidth: 26
-    rowHeight: 48
----
-packet-beta
-0-7: "5B (1 B)"
-8-23: "Length (2 B)"
-24-31: "Message …"
-```
-
-Each row is 32 bits wide. The diagrams show where the payload starts. For the two replies, that's byte 3. The plaintext message takes up `length - 2` bytes.
-
-The length is big endian and counts everything after the first byte. So, for the request we have `0xB4 - 3 = 177` bytes of ciphertext. The reply skips the request type, so we get `0x82 - 2 = 128` bytes.
+For the request we have `0xB4 - 3 = 177` bytes of ciphertext. The reply skips the request type, so we get `0x82 - 2 = 128` bytes.
 
 How much data does the server need to send back to tell us we logged in? Once we decrypt the reply, we get this.
 
@@ -171,7 +206,9 @@ Random (3 B) | 5A | Random (33 B) | Login result (3 B) | Random (88 B)
 
 Three bytes. KTuner checks the second `5A` and skips ahead to byte 37 of the decrypted data to read the result.
 
-The HTTP lookup is plaintext. Once KTuner switches to its own TCP protocol, the requests I saw used `5A`. The reply handler also accepts `5B` and reads the message directly after the length.
+### Encrypting the Traffic
+
+KTuner uses a hardcoded eight-byte key and a feedback byte to start the cipher. For each byte, KTuner XORs the plaintext with the previous ciphertext byte. It then goes through the key one byte at a time, alternating between addition and XOR. To decrypt, we work backwards through the key, subtracting where KTuner added, then XOR with the previous ciphertext byte. The USB protocol uses the same cipher with separate keys.
 
 ### Registering the Unit
 
