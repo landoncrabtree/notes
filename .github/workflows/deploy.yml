@@ -1,6 +1,9 @@
 name: Deploy Quartz site to GitHub Pages
 
 on:
+  pull_request:
+    branches:
+      - v5
   push:
     branches:
       - v5
@@ -12,7 +15,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: "pages"
+  group: pages-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -37,11 +40,13 @@ jobs:
       - name: Build Quartz
         run: npx quartz build
       - name: Upload artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: public
 
   deploy:
+    if: github.event_name != 'pull_request'
     needs: build
     environment:
       name: github-pages
