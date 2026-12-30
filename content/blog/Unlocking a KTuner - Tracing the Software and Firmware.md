@@ -154,35 +154,88 @@ packet-beta
 24-31: "Message …"
 ```
 
-The first byte tells us which format we're looking at. `5A` is encrypted and `5B` is plaintext. The next thing I wanted to figure out was what KTuner actually counts in the length field.
+Length is a two-byte big-endian integer. It counts everything *after* the first byte of the frame (`5A` or `5B`) through the end of the frame. So, the entire packet is `length + 1` bytes. The ciphertext is `length - 3` bytes for a request and `length - 2` bytes for a response. For a plaintext response, the message is `length - 2` bytes.
 
-The length is a two-byte big-endian integer. Start counting immediately **after** the first `5A` or `5B` and stop at the end of the frame. That count includes the two length bytes themselves. So, the entire frame takes up `length + 1` bytes.
+**Decrypted ciphertext**
 
-| Frame | Bytes counted by the length field | Payload size |
-| --- | --- | --- |
-| Request | 1 byte for the request type + 2 bytes for the length + ciphertext | `length - 3` |
-| Response | 2 bytes for the length + ciphertext or plaintext | `length - 2` |
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 128
+    bitWidth: 7
+    rowHeight: 48
+---
+packet-beta
+0-23: "Random (3 B)"
+24-31: "5A"
+32-127: "Random padding (first 12 B)"
+128-255: "Random padding (next 16 B)"
+256-295: "Padding (5 B)"
+296-383: "Message + trailing padding …"
+```
 
-Each row is 32 bits wide. The last field continues past the end of the diagram.
+Both encrypted frames have a second `5A` inside the ciphertext. Once we decrypt it, the first 37 bytes are always laid out the same way. The message starts at byte 37, followed by more random padding. The length of the message depends on the opcode.
 
-### What's Inside the Ciphertext?
+**Encrypting the traffic**
 
-Before encrypting a request, KTuner wraps the message in a bunch of random bytes. We get the same layout when we decrypt a reply. The offsets here start at the first byte of the decrypted buffer.
-
-| Offset | Size | Contents |
-| --- | ---: | --- |
-| 0–2 | 3 B | Random bytes |
-| 3 | 1 B | Inner `5A` marker |
-| 4–36 | 33 B | Random padding |
-| 37 onward | Varies | Message followed by random padding |
-
-So, there's a `5A` at the start of the frame and another one inside the encrypted data. KTuner checks the inner marker and starts reading the message at offset 37. How much it reads depends on the message. For a plaintext `5B` reply, KTuner reads the message directly after the length field.
+KTuner uses a hardcoded eight-byte key and a feedback byte to start the cipher. For each byte, KTuner XORs the plaintext with the previous ciphertext byte. It then goes through the key one byte at a time, alternating between addition and XOR. To decrypt, we work backwards through the key, subtracting where KTuner added, then XOR with the previous ciphertext byte. The USB protocol uses the same cipher with separate keys.
 
 ### A Login Exchange
 
-Here's what I saw when KTuner logged in.
+**Desktop → Server**
 
-**Login request**
+`SuperSock.Update` pulls the registration fields from the plist. Xojo sends each string as a PString, which is just a length byte followed by the string. For example, `ABC` would be `03 41 42 43`. Here's the 80-byte login payload from my capture, with the account data labeled by field.
+
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 128
+    bitWidth: 7
+    rowHeight: 48
+---
+packet-beta
+0-7: "02"
+8-15: "01"
+16-23: "0C"
+24-119: "Email (12 B)"
+120-127: "0B"
+128-215: "Password (11 B)"
+216-223: "0F"
+224-255: "Name (4 B)"
+256-343: "Name (11 B)"
+344-351: "20"
+352-383: "ID (4 B)"
+384-511: "Registration ID (16 B)"
+512-607: "Registration ID (12 B)"
+608-639: "Client version"
+```
+
+The first two bytes identify the login request. The email, password and name are already encrypted at this point. KTuner also transforms the cached MachineID before sending it. The last four bytes are the client version in little endian.
+
+Next, KTuner adds the 37-byte prefix and, in this case, 60 bytes of random padding at the end.
+
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 256
+    bitWidth: 4
+    rowHeight: 40
+---
+packet-beta
+0-255: "Prefix (first 32 B)"
+256-295: "Last 5 B"
+296-511: "Login payload (first 27 B)"
+512-767: "Login payload (next 32 B)"
+768-935: "Login payload (last 21 B)"
+936-1023: "Padding (11 B)"
+1024-1279: "Padding (32 B)"
+1280-1415: "Padding (17 B)"
+```
+
+KTuner encrypts all 177 bytes together and sticks the four-byte header in front. The headers and lengths below are from the capture. The ciphertext prefixes are made up to show where the encrypted bytes go.
 
 ```mermaid
 ---
@@ -193,13 +246,13 @@ config:
     rowHeight: 48
 ---
 packet-beta
-0-7: "5A (1 B)"
-8-15: "Type 02 (1 B)"
-16-31: "Length 00 B4 (2 B)"
-32-63: "Ciphertext (177 B) …"
+0-7: "5A"
+8-15: "02"
+16-31: "00 B4"
+32-63: "BE EF 13 37 … (177 B total)"
 ```
 
-**Login reply**
+**Server → Desktop**
 
 ```mermaid
 ---
@@ -210,20 +263,29 @@ config:
     rowHeight: 48
 ---
 packet-beta
-0-7: "5A (1 B)"
-8-23: "Length 00 82 (2 B)"
-24-31: "Ciphertext (128 B) …"
+0-7: "5A"
+8-23: "00 82"
+24-31: "CA"
+32-63: "FE 42 19 … (128 B total)"
 ```
 
-The request starts with `5A 02 00 B4`. Reading `00 B4` in big endian gives us 180. Add the first `5A` and we have 181 bytes total. We can now subtract the entire four-byte header and get `181 - 4 = 177` bytes of ciphertext.
+KTuner decrypts the 128 bytes after the header. In the example above, that starts with `CA`. At offset 37 in the decrypted buffer we get the login result.
 
-The reply starts with `5A 00 82`. That's 130 bytes after `5A`, or 131 bytes total. There's no request type in the reply, so the header is three bytes long. That leaves `131 - 3 = 128` bytes of ciphertext.
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 24
+    bitWidth: 34
+    rowHeight: 48
+---
+packet-beta
+0-7: "Family 01"
+8-15: "Opcode 02"
+16-23: "Status 01"
+```
 
-How much of that reply does KTuner actually use? Once we decrypt those 128 bytes, the login result starts at offset 37 and takes up three bytes. One byte each for the response family, opcode and status. That leaves `128 - 37 - 3 = 88` bytes of random padding at the end.
-
-### Encrypting the Traffic
-
-KTuner uses a hardcoded eight-byte key and a feedback byte to start the cipher. For each byte, KTuner XORs the plaintext with the previous ciphertext byte. It then goes through the key one byte at a time, alternating between addition and XOR. To decrypt, we work backwards through the key, subtracting where KTuner added, then XOR with the previous ciphertext byte. The USB protocol uses the same cipher with separate keys.
+That's it. `01 02 01` tells us the login was successful. The remaining 88 bytes are padding.
 
 ### Registering the Unit
 
@@ -290,31 +352,86 @@ I worked backwards from the message KTuner displays after a successful unlock. T
 
 ### What Gets Sent to the Server?
 
-`SuperSock.Update` sends the cached registration fields from the plist. Xojo calls these PStrings. For example, `ABC` is `03 41 42 43`. The first byte tells us to read three more.
+The login above uses the MachineID cached in the plist. The next request includes the unit identity, the current ECU profile and a freshly calculated MachineID. KTuner generates an eight-byte `StoreKey` for the unit and ECU fields and uses it again to read the returned records.
 
-The next request includes the unit identity, the current ECU profile and a freshly calculated MachineID. KTuner generates an eight-byte `StoreKey` for the unit and ECU fields and uses it again to read the returned records.
+**Unit request**
 
-Each field in brackets is a PString.
+The string lengths here are from one request. The one-byte fields before the strings are their lengths in hex.
 
-```text
-Account
-  Opcode | Version | [Email] | [Password] | [Name] | [Registration ID] | Client version
-
-Unit
-  Opcode | StoreKey (8 B) | [Current PC ID] | [Unit identity] | [VIN]
-         | [ECU type] | [Part number] | [Software] | [Reserved] | Calibration (4 B)
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 128
+    bitWidth: 7
+    rowHeight: 48
+---
+packet-beta
+0-7: "Op"
+8-71: "StoreKey (8 B)"
+72-79: "20"
+80-127: "PC ID (6 B)"
+128-255: "PC ID (16 B)"
+256-335: "PC ID (10 B)"
+336-343: "13"
+344-383: "Unit (5 B)"
+384-495: "Unit identity (14 B)"
+496-503: "11"
+504-511: "VIN"
+512-639: "VIN (16 B)"
+640-647: "0E"
+648-759: "ECU type (14 B)"
+760-767: "0B"
+768-855: "Part number (11 B)"
+856-863: "0E"
+864-887: "Software"
+888-975: "Software (11 B)"
+976-983: "00"
+984-1015: "Calibration"
 ```
 
-The reserved string is empty, so it takes up one byte for the length. The calibration and client version are little endian. The server uses big endian for the numbers in its reply.
+The reserved string is empty, so all we get is the `00` length byte right before the calibration value. The request uses little endian for the calibration. The reply uses big endian.
 
-```text
-Unit reply
-  Family | Opcode | Status | Double (8 B) | [Unit identity]
-  Type | Limit | Enabled | ID (4 B) | Allow (2 B) | Record count (2 B)
+**Unit reply**
 
-For each ECU record
-  [VIN] | [ECU type] | [Part number] | [Software] | [Reserved] | Calibration (4 B)
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 128
+    bitWidth: 7
+    rowHeight: 48
+---
+packet-beta
+0-7: "Fam"
+8-15: "Op"
+16-23: "Stat"
+24-87: "Double (8 B)"
+88-95: "Len"
+96-127: "Unit ID …"
 ```
+
+The unit identity is a PString. After it, the server sends the following fields and repeats the ECU record for each entry in the count.
+
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 128
+    bitWidth: 7
+    rowHeight: 48
+---
+packet-beta
+0-7: "Type"
+8-15: "Limit"
+16-23: "Flag"
+24-55: "ID (4 B)"
+56-71: "Allow"
+72-87: "Count"
+88-127: "ECU records …"
+```
+
+Each ECU record contains five PStrings (VIN, ECU type, part number, software and a reserved string) followed by a four-byte calibration value.
 
 | Request | MachineID |
 | --- | --- |
@@ -374,9 +491,38 @@ Next, the desktop asks for the current ECU information and the pairing informati
 
 Here's the USB exchange for that read. The request length counts the command itself. The reply length counts the two blocks and the flags byte.
 
-```text
-PC → Unit   Frame marker (2 B) | 02 00 | Read command (2 B)
-Unit → PC   Reply type (1 B)   | 87 00 | Current (62 B) | Pairing (72 B) | Flags (1 B)
+**Request**
+
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 48
+    bitWidth: 18
+    rowHeight: 48
+---
+packet-beta
+0-15: "Frame marker"
+16-31: "02 00"
+32-47: "Read command"
+```
+
+**Response**
+
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 128
+    bitWidth: 7
+    rowHeight: 48
+---
+packet-beta
+0-7: "Type"
+8-23: "87 00"
+24-519: "Current (62 B)"
+520-1095: "Pairing (72 B)"
+1096-1103: "Flags"
 ```
 
 USB lengths are little endian, so `87 00` is 135 bytes. The two blocks are encrypted separately. If you read them as one continuous stream, the first block looks fine and the second starts off with garbage.
