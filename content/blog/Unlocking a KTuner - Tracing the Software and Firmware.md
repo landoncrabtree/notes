@@ -372,7 +372,7 @@ I worked backwards from the message KTuner displays after a successful unlock. T
 
 The login uses the MachineID cached in the plist. For the next request, KTuner calculates it again on the current PC. On Windows, that's `uppercase_hex(MD5("MachineID" || disk_serial || cpu_brand))`. The disk serial is the first `Win32_PhysicalMedia.SerialNumber` converted to UTF-8. The CPU brand comes from CPUID, up to the first null byte. KTuner concatenates the three values without separators.
 
-The desktop generates an eight-byte `StoreKey` for the unit and ECU fields and uses it again to read the returned records. I could follow where KTuner uses the key, but I didn't identify the generator. I can't say whether it's a CSPRNG.
+The desktop generates an eight-byte `StoreKey` for the unit and ECU fields and uses it again to read the returned records.
 
 **Unit request**
 
@@ -479,7 +479,7 @@ sequenceDiagram
 
 ### Session Establishment
 
-The desktop and unit start with a device-specific key tied to the FTDI chip. The desktop sends a 16-byte challenge. The unit replies with an eight-byte session key and the last four bytes of the challenge. Once the desktop checks those four bytes, it uses the session key for the rest of the USB connection. I didn't identify the generators for the desktop challenge or the firmware's session key.
+The desktop and unit start with a device-specific key tied to the FTDI chip. The desktop sends a 16-byte challenge. The unit replies with an eight-byte session key and the last four bytes of the challenge. Once the desktop checks those four bytes, it uses the session key for the rest of the USB connection.
 
 ### Reading Unit Information
 
