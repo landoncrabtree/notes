@@ -21,8 +21,6 @@ I originally planned to dump the firmware from the physical board instead. Howev
 
 Fast forward a bit and I remembered there's an "Update Device" option in KTuner. Where does the software get the firmware for a device I just broke? Turns out I had it the entire time.
 
-I looked at KTuner 1.0.14.3 and the V1.2 firmware. I checked the network exchange against the service and ran individual firmware routines in an emulator. I never got to try a full unlock on the hardware.
-
 ## The Binary
 
 ### Binary Protections
@@ -72,36 +70,55 @@ I used the lengths in the header to find the end of each resource. This gave me 
 
 The V1 updater runs the resource through `FDecrypt`, pads it to a 16-byte boundary and encrypts the USB transfer with AES-ECB.
 
-The V1.2 and V2 updater splits the resource into 256-byte chunks and sends them over USB as-is. There’s an XOR loop in the desktop code, but the counters and increments are all zero. My guess is that the bootloader handles the decoding.
+The V1.2 and V2 updater sends the encoded resource over USB in 256-byte chunks. The XOR loop in the desktop code has zeroed counters and increments, so the bytes go through as-is.
 
-I noticed the same blocks of data repeating 512 bytes apart. The transform uses two interleaved XOR streams, one for even offsets and one for odd offsets. Once decoded, the V1.2 image had AVR reset vectors and readable KTuner strings. I loaded it into Ghidra as AVR8 code starting at flash address zero.
+I noticed blocks repeating every 512 bytes. Turns out the firmware uses two interleaved XOR streams. Each stream has its own counter and increment.
+
+```python
+def transform(data, counters, steps):
+    counters = list(counters)
+    out = bytearray()
+    for i, byte in enumerate(data):
+        lane = i % 2
+        counters[lane] = (counters[lane] + steps[lane]) % 256
+        out.append(byte ^ counters[lane])
+    return bytes(out)
+```
+
+Once decoded, the V1.2 image had AVR reset vectors and readable KTuner strings. I loaded it into Ghidra as AVR8 code starting at flash address zero.
 
 ### FEncrypt and FDecrypt
 
 I expected to find the decryption logic in `FDecrypt` itself. Following its dispatch table at runtime eventually led to a separately mapped Xojo plugin called `EHEncrypt.dll`.
 
-For every byte in the password, `FDecrypt` makes a pass over the entire buffer. The position `i` starts at 1 on each pass. Every third byte in a group of four uses the first password byte `p0` instead of the current byte `c`. All of the arithmetic is modulo 256.
+For each byte in the password, `FEncrypt` makes a pass over the entire buffer. The operation changes every four bytes.
 
-```text
-i % 4 == 1: byte -= offset + i + c
-i % 4 == 2: byte += c - offset - i
-i % 4 == 3: byte += p0 - offset - i
-i % 4 == 0: byte += c - 3 - offset - i
+```python
+def encrypt(data, password, offset=0):
+    out = bytearray(data)
+    for c in password:
+        for i, byte in enumerate(out):
+            position = offset + i + 1
+            if i % 4 == 0:
+                out[i] = (byte + position + c) % 256
+            elif i % 4 == 1:
+                out[i] = (byte + position - c) % 256
+            elif i % 4 == 2:
+                out[i] = (byte + position - password[0]) % 256
+            else:
+                out[i] = (byte + position - c + 3) % 256
+    return bytes(out)
 ```
 
-`FEncrypt` reverses the additions and subtractions.
-
-I ended up seeing these same functions again when I started looking at the account information KTuner saves on your PC.
+`FDecrypt` reverses the additions and subtractions.
 
 ## Registering and Locking a Unit
 
 When you first open KTuner with the unit plugged in, you can register an account. If you've already got one and you're setting up a new PC, you enter the same email and password and click **Update**. [Account Registration](https://www.ktuner.com/KTunerHelp/account_registration.htm)
 
-Once you plug the unit into the car, KTuner asks you to add it to your account. After that, you get a second prompt asking if you want to lock it to the ECU. Both steps require internet access. I used KTuner's instructions for the prompts and followed the pairing code to see where the ECU information ends up. [V1.2 Locking and Unlocking](https://www.ktuner.com/KTunerHelp/v1_2_locking_to_unlocking_from_an_ecu.htm)
+Once you plug the unit into the car, KTuner asks you to add it to your account. After that, you get a second prompt asking if you want to lock it to the ECU. Both steps require internet access. [V1.2 Locking and Unlocking](https://www.ktuner.com/KTunerHelp/v1_2_locking_to_unlocking_from_an_ecu.htm)
 
 ### KTuner's Network Protocol
-
-I wanted to see what KTuner was sending over the network, so I started with `SuperSock`.
 
 `SuperSock` gets the server address from `/gaddress` and opens a TCP connection. KTuner uses its own protocol over TCP. Requests are encrypted and the server can respond with either an encrypted or a plaintext message.
 
@@ -179,7 +196,24 @@ Both encrypted frames have a second `5A` inside the ciphertext. Once we decrypt 
 
 **Encrypting the traffic**
 
-KTuner uses a hardcoded eight-byte key and a feedback byte to start the cipher. For each byte, KTuner XORs the plaintext with the previous ciphertext byte. It then goes through the key one byte at a time, alternating between addition and XOR. To decrypt, we work backwards through the key, subtracting where KTuner added, then XOR with the previous ciphertext byte. The USB protocol uses the same cipher with separate keys.
+KTuner uses an eight-byte key and feeds the previous ciphertext byte into the next round. The USB protocol uses the same cipher with different keys.
+
+```python
+def encrypt_frame(data, key, previous):
+    out = bytearray()
+    for byte in data:
+        value = byte ^ previous
+        for i, k in enumerate(key):
+            if i % 2 == 0:
+                value = (value + k) % 256
+            else:
+                value ^= k
+        out.append(value)
+        previous = value
+    return bytes(out)
+```
+
+To decrypt, we work backwards through the key, subtracting where we added, then XOR with the previous ciphertext byte.
 
 ### A Login Exchange
 
@@ -212,7 +246,7 @@ packet-beta
 608-639: "Client version"
 ```
 
-The first two bytes identify the login request. The email, password and name are already encrypted at this point. KTuner also transforms the cached MachineID before sending it. The last four bytes are the client version in little endian.
+KTuner sends the encrypted email, password and name from the plist. The last four bytes are the client version in little endian.
 
 Next, KTuner adds the 37-byte prefix and, in this case, 60 bytes of random padding at the end.
 
@@ -235,7 +269,7 @@ packet-beta
 1280-1415: "Padding (17 B)"
 ```
 
-KTuner encrypts all 177 bytes together and sticks the four-byte header in front. The headers and lengths below are from the capture. The ciphertext prefixes are made up to show where the encrypted bytes go.
+KTuner encrypts all 177 bytes together and sticks the four-byte header in front. The headers are from my capture. I used example ciphertext for both packets.
 
 ```mermaid
 ---
@@ -269,7 +303,7 @@ packet-beta
 32-63: "FE 42 19 … (128 B total)"
 ```
 
-KTuner decrypts the 128 bytes after the header. In the example above, that starts with `CA`. At offset 37 in the decrypted buffer we get the login result.
+The login result starts at offset 37 in the decrypted reply.
 
 ```mermaid
 ---
@@ -288,8 +322,6 @@ packet-beta
 That's it. `01 02 01` tells us the login was successful. The remaining 88 bytes are padding.
 
 ### Registering the Unit
-
-Here's how I pieced together the registration process from KTuner's instructions and the code.
 
 ```mermaid
 sequenceDiagram
@@ -338,11 +370,21 @@ Most of the plist is stuff like gauge settings. The interesting part is that you
 | `OE[].Oe4` | Software identifier |
 | `OE[].Oe6` | Calibration value |
 
-### What's Encrypted?
+### How Encryption Works
 
-I figured once I had the XML I could just search for my VIN. Nope. The unit and ECU strings are base64 encoded, and even after decoding them I was still looking at garbage. There's a second transform on those fields which adds a value based on the byte position and string length.
+I figured once I had the XML I could just search for my VIN. Nope. The unit and ECU strings are base64 encoded, and decoding them gives us the bytes from `FEncrypt` above.
 
-The account fields work differently. KTuner uses the MachineID saved in `PRP` as the password for `FEncrypt` on the email, password and name. So, what happens if you move to a new PC?
+```python
+import base64
+
+def encode_field(value, password):
+    encrypted = encrypt(value.encode("ascii"), password)
+    return base64.b64encode(encrypted).decode("ascii")
+```
+
+For example, `encrypt(b"ABCDE", b"AB")` gives us `C6 C3 C7 CF D2` in hex. Base64 encoding those five bytes gives us `xsPHz9I=`.
+
+The email, password and name use the MachineID from `PRP` as their password.
 
 ## Unlocking the Unit
 
@@ -352,45 +394,28 @@ I worked backwards from the message KTuner displays after a successful unlock. T
 
 ### What Gets Sent to the Server?
 
-The login above uses the MachineID cached in the plist. The next request includes the unit identity, the current ECU profile and a freshly calculated MachineID. KTuner generates an eight-byte `StoreKey` for the unit and ECU fields and uses it again to read the returned records.
+The login uses the MachineID cached in the plist. For the next request, KTuner calculates it again on the current PC. On Windows, that's `uppercase_hex(MD5("MachineID" || disk_serial || cpu_brand))`. The disk serial is the first `Win32_PhysicalMedia.SerialNumber` converted to UTF-8. The CPU brand comes from CPUID, up to the first null byte. KTuner concatenates the three values without separators.
+
+The desktop generates an eight-byte `StoreKey` for the unit and ECU fields and uses it again to read the returned records.
 
 **Unit request**
 
-The string lengths here are from one request. The one-byte fields before the strings are their lengths in hex.
+The unit request has a 127-byte payload. Each PString starts with a one-byte length.
 
-```mermaid
----
-config:
-  packet:
-    bitsPerRow: 128
-    bitWidth: 7
-    rowHeight: 48
----
-packet-beta
-0-7: "Op"
-8-71: "StoreKey (8 B)"
-72-79: "20"
-80-127: "PC ID (6 B)"
-128-255: "PC ID (16 B)"
-256-335: "PC ID (10 B)"
-336-343: "13"
-344-383: "Unit (5 B)"
-384-495: "Unit identity (14 B)"
-496-503: "11"
-504-511: "VIN"
-512-639: "VIN (16 B)"
-640-647: "0E"
-648-759: "ECU type (14 B)"
-760-767: "0B"
-768-855: "Part number (11 B)"
-856-863: "0E"
-864-887: "Software"
-888-975: "Software (11 B)"
-976-983: "00"
-984-1015: "Calibration"
-```
+| Field | Length prefix (hex) | Data bytes |
+| --- | --- | ---: |
+| Opcode | — | 1 |
+| StoreKey | — | 8 |
+| Current MachineID | `20` | 32 |
+| Unit serial + FTDI ID | `13` | 19 |
+| VIN | `11` | 17 |
+| ECU type | `0E` | 14 |
+| Part number | `0B` | 11 |
+| Software identifier | `0E` | 14 |
+| Reserved string | `00` | 0 |
+| Calibration | — | 4 |
 
-The reserved string is empty, so all we get is the `00` length byte right before the calibration value. The request uses little endian for the calibration. The reply uses big endian.
+The calibration value is little endian in the request and big endian in the reply.
 
 **Unit reply**
 
@@ -478,18 +503,11 @@ sequenceDiagram
 
 ### Session Establishment
 
-The desktop and unit start with a device-specific key tied to the FTDI chip. The desktop sends a random challenge and the unit sends back a session key along with part of the challenge. Once the desktop verifies the reply, it uses that session key for the rest of the USB connection.
+The desktop and unit start with a device-specific key tied to the FTDI chip. The desktop sends a 16-byte challenge. The unit replies with an eight-byte session key and the last four bytes of the challenge. Once the desktop checks those four bytes, it uses the session key for the rest of the USB connection.
 
 ### Reading Unit Information
 
-Next, the desktop asks for the current ECU information and the pairing information stored on the unit. The response contains two independently encrypted blocks:
-
-| Block | Contents |
-| --- | --- |
-| Current | ECU type, VIN, part number, software identifier and calibration value read from the attached ECU |
-| Pairing | The unit's stored pairing information, including VIN and calibration value |
-
-Here's the USB exchange for that read. The request length counts the command itself. The reply length counts the two blocks and the flags byte.
+KTuner reads the current ECU profile from the car and the saved pairing from EEPROM.
 
 **Request**
 
@@ -525,7 +543,17 @@ packet-beta
 1096-1103: "Flags"
 ```
 
-USB lengths are little endian, so `87 00` is 135 bytes. The two blocks are encrypted separately. If you read them as one continuous stream, the first block looks fine and the second starts off with garbage.
+USB lengths are little endian, so `87 00` is 135 bytes. That's 62 bytes for the current ECU, 72 for the saved pairing and one for the flags. The flags tell us which layout we're looking at. Here's the normal layout after decrypting the two blocks separately.
+
+| Field | Current (62 B) | Pairing (72 B) |
+| --- | --- | --- |
+| ECU type | 2–15 | 58–71 |
+| VIN | 16–32 | 10–26 |
+| Part number | 33–43 | 45–55 |
+| Software identifier | 44–57 | 29–42 |
+| Calibration (little endian) | 58–61 | 4–7 |
+
+Offsets are relative to the start of each decrypted block.
 
 ### Commit and Verification
 
@@ -537,15 +565,13 @@ The desktop reads the pairing block one more time. If the saved calibration valu
 
 ### Validating With avr8js
 
-Since I no longer had a working unit, I wanted some way to verify that the decompiler output actually matched what the firmware would do. Rewriting the routine in Python and testing my own rewrite wouldn't prove much, so I used [`avr8js`](https://github.com/wokwi/avr8js) to execute the original decoded AVR instructions instead.
-
-I loaded the original AVR instructions into the emulator and set up two fake ECU profiles in memory. With matching profiles, the handler reached `ClearPairing` and erased the pairing and tune metadata. With a mismatch, the saved pairing stayed intact.
+I ran the original AVR instructions in an emulator with two fake ECU profiles. With matching profiles, the handler reached `ClearPairing` and erased the pairing and tune metadata. With a mismatch, the saved pairing stayed intact. [avr8js](https://github.com/wokwi/avr8js)
 
 ## What Do You Actually Need to Unlock It?
 
 So, what do you need? An account the server accepts, an internet connection and the KTuner plugged into the original car after flashing it back to stock.
 
-The server returns a record of the unit and its paired ECU. My guess is that the server-side unlock frees up the unit for registration again. I didn't test that part. What I could verify was that the KTuner keeps its own copy of the pairing in EEPROM. The firmware clears it after checking the connected ECU.
+My guess is that the server-side unlock frees up the unit for registration again. The KTuner still has its own copy of the pairing in EEPROM, which it clears after checking the connected ECU.
 
 So, back to my Accord. I had flashed the car back to stock, which made the unlock option available. I still needed to click it while I had the car. By the time I went to sell the KTuner, the one thing it wanted to check was sitting in somebody else's driveway.
 
