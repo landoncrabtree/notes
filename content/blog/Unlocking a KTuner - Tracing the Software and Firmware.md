@@ -340,9 +340,27 @@ Most of the plist is stuff like gauge settings. The interesting part is that you
 
 ### What's Encrypted?
 
-I figured once I had the XML I could just search for my VIN. Nope. The unit and ECU strings are base64 encoded, and even after decoding them I was still looking at garbage. There's a second transform on those fields which adds a value based on the byte position and string length.
+I figured once I had the XML I could just search for my VIN. Nope. The unit and ECU strings are base64 encoded, and even after decoding them I was still looking at garbage.
 
-The account fields work differently. KTuner uses the MachineID saved in `PRP` as the password for `FEncrypt` on the email, password and name. So, what happens if you move to a new PC?
+Remember how `FEncrypt` makes one pass over the data for every byte in the password? We can combine those passes into a single addition per byte. The position term gets added once per pass, so the length here is the **password length**, even if we're looking at a 17-byte VIN.
+
+```text
+encoded[i] = (original[i] + password_length * (i + 1) + delta[i % 4]) % 256
+```
+
+For example, let's use `AB` as the password and `ABCDE` as the input. The password bytes are 65 and 66, so the first addition is `65 + 66 = 131`. The four values in `delta` are `[131, -131, -130, -125]` with the offset set to zero.
+
+| Input | Calculation | Encoded byte |
+| --- | --- | ---: |
+| A | 65 + 2 × 1 + 131 | 198 |
+| B | 66 + 2 × 2 − 131 | 195 |
+| C | 67 + 2 × 3 − 130 | 199 |
+| D | 68 + 2 × 4 − 125 | 207 |
+| E | 69 + 2 × 5 + 131 | 210 |
+
+The second result is negative, so we wrap it around to 195. By the time we get to `E`, we're back to the first addition. To get the original bytes back, we subtract the same amounts modulo 256.
+
+The registration fields use `FEncrypt` with the MachineID saved in `PRP` as the password for the email, password and name.
 
 ## Unlocking the Unit
 
@@ -352,43 +370,26 @@ I worked backwards from the message KTuner displays after a successful unlock. T
 
 ### What Gets Sent to the Server?
 
-The login above uses the MachineID cached in the plist. The next request includes the unit identity, the current ECU profile and a freshly calculated MachineID. KTuner generates an eight-byte `StoreKey` for the unit and ECU fields and uses it again to read the returned records.
+The login uses the MachineID cached in the plist. For the next request, KTuner calculates it again on the current PC. On Windows, that's `uppercase_hex(MD5("MachineID" || disk_serial || cpu_brand))`. The disk serial is the first `Win32_PhysicalMedia.SerialNumber` converted to UTF-8. The CPU brand comes from CPUID, up to the first null byte. KTuner concatenates the three values without separators.
+
+The desktop generates an eight-byte `StoreKey` for the unit and ECU fields and uses it again to read the returned records. I could follow where KTuner uses the key, but I didn't identify the generator. I can't say whether it's a CSPRNG.
 
 **Unit request**
 
-The string lengths here are from one request. The one-byte fields before the strings are their lengths in hex.
+Here's the 127-byte payload from one request. Each PString has a one-byte length prefix. For example, `11` in hex is 17, so the VIN takes up 18 bytes on the wire including the length byte.
 
-```mermaid
----
-config:
-  packet:
-    bitsPerRow: 128
-    bitWidth: 7
-    rowHeight: 48
----
-packet-beta
-0-7: "Op"
-8-71: "StoreKey (8 B)"
-72-79: "20"
-80-127: "PC ID (6 B)"
-128-255: "PC ID (16 B)"
-256-335: "PC ID (10 B)"
-336-343: "13"
-344-383: "Unit (5 B)"
-384-495: "Unit identity (14 B)"
-496-503: "11"
-504-511: "VIN"
-512-639: "VIN (16 B)"
-640-647: "0E"
-648-759: "ECU type (14 B)"
-760-767: "0B"
-768-855: "Part number (11 B)"
-856-863: "0E"
-864-887: "Software"
-888-975: "Software (11 B)"
-976-983: "00"
-984-1015: "Calibration"
-```
+| Field | Length prefix (hex) | Data bytes |
+| --- | --- | ---: |
+| Opcode | — | 1 |
+| StoreKey | — | 8 |
+| Current MachineID | `20` | 32 |
+| Unit serial + FTDI ID | `13` | 19 |
+| VIN | `11` | 17 |
+| ECU type | `0E` | 14 |
+| Part number | `0B` | 11 |
+| Software identifier | `0E` | 14 |
+| Reserved string | `00` | 0 |
+| Calibration | — | 4 |
 
 The reserved string is empty, so all we get is the `00` length byte right before the calibration value. The request uses little endian for the calibration. The reply uses big endian.
 
@@ -478,16 +479,11 @@ sequenceDiagram
 
 ### Session Establishment
 
-The desktop and unit start with a device-specific key tied to the FTDI chip. The desktop sends a random challenge and the unit sends back a session key along with part of the challenge. Once the desktop verifies the reply, it uses that session key for the rest of the USB connection.
+The desktop and unit start with a device-specific key tied to the FTDI chip. The desktop sends a 16-byte challenge. The unit replies with an eight-byte session key and the last four bytes of the challenge. Once the desktop checks those four bytes, it uses the session key for the rest of the USB connection. I didn't identify the generators for the desktop challenge or the firmware's session key.
 
 ### Reading Unit Information
 
-Next, the desktop asks for the current ECU information and the pairing information stored on the unit. The response contains two independently encrypted blocks:
-
-| Block | Contents |
-| --- | --- |
-| Current | ECU type, VIN, part number, software identifier and calibration value read from the attached ECU |
-| Pairing | The unit's stored pairing information, including VIN and calibration value |
+The desktop asks for two sets of ECU information. The first comes from the car that's plugged in right now. The second is what the KTuner saved in EEPROM when you locked it to the car.
 
 Here's the USB exchange for that read. The request length counts the command itself. The reply length counts the two blocks and the flags byte.
 
@@ -525,7 +521,17 @@ packet-beta
 1096-1103: "Flags"
 ```
 
-USB lengths are little endian, so `87 00` is 135 bytes. The two blocks are encrypted separately. If you read them as one continuous stream, the first block looks fine and the second starts off with garbage.
+USB lengths are little endian, so `87 00` is 135 bytes. That's 62 bytes for the current ECU, 72 for the saved pairing and one for the flags. The flags tell us which layout we're looking at. Here's the normal layout after decrypting the two blocks separately.
+
+| Field | Current (62 B) | Pairing (72 B) |
+| --- | --- | --- |
+| ECU type | 2–15 | 58–71 |
+| VIN | 16–32 | 10–26 |
+| Part number | 33–43 | 45–55 |
+| Software identifier | 44–57 | 29–42 |
+| Calibration (little endian) | 58–61 | 4–7 |
+
+The offsets start at zero in each block and include both endpoints. The VIN is 17 bytes in both blocks. It starts at byte 16 in the current block and byte 10 in the saved one. The pairing block starts with two random bytes. I didn't identify the remaining bytes at offsets 2–3, 8–9, 27–28, 43–44 and 56–57, or the first two bytes of the current block.
 
 ### Commit and Verification
 
