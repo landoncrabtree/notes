@@ -165,23 +165,49 @@ For each byte, KTuner XORs the plaintext with the previous ciphertext byte. It t
 One thing that threw me off was a 128-byte encrypted response to the login request. How much data does the server need to send back to tell us we logged in?
 
 ```text
-TCP frame
-  Header | Length | Encrypted data
+On the wire
+  PC → Server   5A | Request type | Length (2 B) | Ciphertext
+  Server → PC   5A | 00 82                       | Ciphertext (128 B)
 
-Decrypted data
-  Random prefix | Marker | Padding | Message | Random tail
+Inside that 128-byte reply
+  Random (3 B) | 5A | Random (33 B) | Login result (3 B) | Random (88 B)
+                                      Family | Opcode | Status
 
-Login response
-  Family | Opcode | Status
+Plaintext response
+  Server → PC   5B | Length (2 B) | Message
 ```
 
-Three bytes. The length in the header includes the encrypted envelope. There's also a plaintext response format where the message starts right after the header.
+Three bytes. The first `5A` tells us the frame is encrypted. The second one is a marker KTuner checks after decryption. The length is big endian and counts everything after the first byte, so `00 82` is 130 bytes including the two bytes we just read.
 
 ### Which MachineID?
 
-`SuperSock.Update` sends the cached registration fields from the plist. They're Xojo PStrings, meaning the first byte tells us how many bytes to read for the string. For example, `ABC` takes up four bytes including the length.
+`SuperSock.Update` sends the cached registration fields from the plist. Xojo calls these PStrings. For example, `ABC` is `03 41 42 43`. The first byte tells us to read three more.
 
 The next request includes the unit identity, the current ECU profile and a freshly calculated MachineID. KTuner generates an eight-byte `StoreKey` for the unit and ECU fields and uses it again to read the returned records.
+
+Here's how those two requests break down once we get to the message inside the frame. Each bracketed field is a PString.
+
+```text
+Account
+  Opcode | Version | [Email] | [Password] | [Name] | [Registration ID] | Client version
+
+Unit
+  Opcode | StoreKey (8 B) | [Current PC ID] | [Unit identity] | [VIN]
+         | [ECU type] | [Part number] | [Software] | [Reserved] | Calibration (4 B)
+```
+
+The reserved string is empty, so it takes up one byte for the length. The calibration and client version are little endian. The server uses big endian for the numbers in its reply.
+
+```text
+Unit reply
+  Family | Opcode | Status | Double (8 B) | [Unit identity]
+  Type | Limit | Enabled | ID (4 B) | Allow (2 B) | Record count (2 B)
+
+For each ECU record
+  [VIN] | [ECU type] | [Part number] | [Software] | [Reserved] | Calibration (4 B)
+```
+
+The record count is what I was looking for. KTuner uses it to decide whether to go ahead with the USB command.
 
 | Request | MachineID |
 | --- | --- |
@@ -238,7 +264,14 @@ Next, the desktop asks for the current ECU information and the pairing informati
 | Current | ECU type, VIN, part number, software identifier and calibration value read from the attached ECU |
 | Pairing | The unit's stored pairing information, including VIN and calibration value |
 
-The two blocks are encrypted separately. If you read them as one continuous stream, the first block looks fine and the second starts off with garbage. A flags byte at the end describes the layout.
+Here's the USB exchange for that read. The request length counts the command itself. The reply length counts the two blocks and the flags byte.
+
+```text
+PC → Unit   Frame marker (2 B) | 02 00 | Read command (2 B)
+Unit → PC   Reply type (1 B)   | 87 00 | Current (62 B) | Pairing (72 B) | Flags (1 B)
+```
+
+USB lengths are little endian, so `87 00` is 135 bytes. The two blocks are encrypted separately. If you read them as one continuous stream, the first block looks fine and the second starts off with garbage.
 
 ### Commit and Verification
 
