@@ -22,6 +22,7 @@ I utilize [Obsidian](https://obsidian.md) as my primary method of note-taking. T
 | 2024 | [[A Review of offSec's OSCP+]]                      |
 | 2024 | [[Is College Worth it for Cybersecurity?]]          |
 | 2025 | [[Hacking the TP-LINK Tapo C100 Camera]]            |
+| 2026 | [[Unlocking a KTuner - Tracing the Software and Firmware]] |
 
 
 # Writeups
