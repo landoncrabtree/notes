@@ -12,13 +12,41 @@ I bought a KTuner, flashed the car, and that was it. Some time later, I decided 
 
 I reached out to KTuner and showed them proof that the ECU had been flashed back to stock. They refused to unlock the unit and said my only option was to purchase a new one. At that point, I wanted to figure out how the locking actually worked. Was it a desktop setting, something stored on a server, or enforced by the device itself? What did the unlock button actually do?
 
-My first attempt at answering those questions was mostly static analysis of `KTuner.exe`. The TL;DR of what I found was that unlocking was both server and device controlled: the program contacted a service and, depending on the response, sent a command over USB. Both protocols used custom encryption, and following them statically through a packed Xojo application was... not fun.
+I started with `KTuner.exe` in Ghidra. I could follow the unlock button far enough to see a TCP request followed by a USB command. Both were encrypted and I was getting pretty tired of trying to follow a packed Xojo application. Surely it'd be easier to just dump the firmware, right?
 
 I originally planned to dump the firmware from the physical board instead. However, the enclosure is ultrasonically welded and doesn't have a normal seam to pry apart. While opening it with a razor blade, I apparently damaged a connection or shorted something. The unit stopped working and, well, that ended the first version of this project.
 
-This time, I went back to the Windows application. There is an "Update Device" option in the software, so the firmware either had to be downloaded or bundled somewhere inside `KTuner.exe`. It turns out it was bundled. After recovering it, we can follow the unlock operation all the way from the button handler to the firmware routine that clears the pairing data. The intended flow has two separate checks: the desktop gets approval from a KTuner service, and then the device verifies that it is connected to the ECU it was originally paired with.
+Fast forward a bit and I remembered there's an "Update Device" option in KTuner. Where does the software get the firmware for a device I just broke? Turns out I had it the entire time.
 
-This research covers **KTuner 1.0.14.3 and its V1.2 firmware**. I observed the network exchange against the real service and validated the original AVR firmware instructions in an emulator. However, I wasn't able to test a full physical unlock since my original unit was no longer usable.
+I looked at KTuner 1.0.14.3 and the V1.2 firmware. I checked the network exchange against the service and ran individual firmware routines in an emulator. I never got to try a full unlock on the hardware.
+
+## Registering and Locking a Unit
+
+When you first open KTuner with the unit plugged in, you can register an account. If you've already got one and you're setting up a new PC, you enter the same email and password and click **Update**. [Account Registration](https://www.ktuner.com/KTunerHelp/account_registration.htm)
+
+Once you plug the unit into the car, KTuner asks you to add it to your account. After that, you get a second prompt asking if you want to lock it to the ECU. Both steps require internet access. I used KTuner's instructions for the prompts and followed the pairing code to see where the ECU information ends up. [V1.2 Locking and Unlocking](https://www.ktuner.com/KTunerHelp/v1_2_locking_to_unlocking_from_an_ecu.htm)
+
+```mermaid
+sequenceDiagram
+    participant PC as KTuner.exe
+    participant Server as KTuner server
+    participant Unit as V1.2
+    participant ECU
+    PC->>Server: Register or update account
+    PC->>Unit: Read unit and ECU information
+    Unit->>ECU: Read identity
+    ECU-->>Unit: VIN, ECU type and part number
+    Unit-->>PC: Unit and vehicle profiles
+    PC->>Server: Register unit
+    Server-->>PC: Registration result
+    Note over PC: User confirms ECU lock
+    PC->>Server: Request ECU pairing
+    Server-->>PC: Pairing response
+    PC->>Unit: Commit pairing
+    Note over Unit: Save ECU profile in EEPROM
+```
+
+The part I was interested in was that last step. If I'd already flashed the car back to stock, what was still saved on the KTuner?
 
 ## Getting Into the Application
 
@@ -62,7 +90,7 @@ struct XojoResource {
 };
 ```
 
-The important part here is to use the lengths instead of hardcoding file offsets, since these resources can move between releases. For sanity sake, I also checked that each entry stayed inside the file, had a NUL-terminated name and produced the same hash every time it was extracted.
+I used the lengths in the header to find the end of each resource. This gave me five firmware images.
 
 | Resource | Target | Encoded bytes | Encoded SHA-256 |
 | --- | --- | ---: | --- |
@@ -78,7 +106,7 @@ The older updater chooses one of two resources based on the device type and vers
 
 The desktop's `FDecrypt` wrapper didn't actually contain the transform. Following its dispatch table at runtime eventually led to a separately mapped Xojo plugin called `EHEncrypt.dll`.
 
-Decompiling the plugin revealed a bytewise additive transform. For every byte in the password, it walks the entire input using a one-based position counter. The operation changes depending on the position modulo four, and all arithmetic wraps at 255. With `c` as the current password byte and `p0` as the first password byte, decryption looks like this:
+For every byte in the password, `FDecrypt` makes a pass over the entire file. The position `i` starts at 1 on each pass. Every third byte in a group of four uses the first password byte `p0` instead of the current byte `c`. All of the arithmetic is modulo 256.
 
 ```text
 i % 4 == 1: byte -= offset + i + c
@@ -87,28 +115,13 @@ i % 4 == 3: byte += p0 - offset - i
 i % 4 == 0: byte += c - 3 - offset - i
 ```
 
-Encryption just reverses those operations. So, this isn't really modern cryptography; it's a custom obfuscation transform with a fixed password supplied by each call site.
+`FEncrypt` reverses the additions and subtractions.
 
 ### V1.2 and V2 Updater
 
-The V1.2 and V2 updater works differently. It checks the selected resource, splits it into 256-byte chunks and passes those bytes to the USB write path unchanged. There is an XOR loop in the desktop code, but its increments are initialized to zero, making the whole thing a no-op. So, unlike V1, the newer resources must be decoded by the device's update path.
+The V1.2 and V2 updater splits the resource into 256-byte chunks and sends them over USB as-is. There’s an XOR loop in the desktop code, but the counters and increments are all zero. My guess is that the bootloader handles the decoding.
 
-The main clues were repeated ciphertext blocks 512 bytes apart and matching bytes at the same positions in both V2 images. This looked like a repeating, position-dependent mask. I tried all 65,536 possible increment pairs for two alternating byte lanes, ranked the results by entropy, and eventually recovered valid-looking AVR reset vectors and readable `KTuner` strings.
-
-At a high level, the transform is just two interleaved XOR accumulator streams:
-
-```python
-# Illustrative values; each firmware family has its own constants.
-counters = [0xBE, 0xEF]
-steps = [0x13, 0x37]
-
-for i, byte in enumerate(resource):
-    lane = i & 1
-    counters[lane] = (counters[lane] + steps[lane]) & 0xff
-    decoded[i] = byte ^ counters[lane]
-```
-
-V1.2 and V2 use different hardcoded step values. Once decoded, the V1.2 image is clearly AVR8 code loaded at flash byte address zero.
+I noticed the same blocks of data repeating 512 bytes apart. The transform uses two interleaved XOR streams, one for even offsets and one for odd offsets. Once decoded, the V1.2 image had AVR reset vectors and readable KTuner strings. I loaded it into Ghidra as AVR8 code starting at flash address zero.
 
 | Resource | Decoded SHA-256 |
 | --- | --- |
@@ -124,148 +137,68 @@ At this point, I had another problem: after selling the car and breaking the har
 
 Despite the `.plist` extension, this isn't a normal XML property list. The file starts with a short encrypted header followed by an encrypted XML document. Both layers use the same `FDecrypt` routine from earlier, just with different fixed passwords.
 
-A lot of the properties are just normal application settings, but it also caches some useful device and registration information:
+Most of the plist is stuff like gauge settings. The interesting part is that you can have multiple KTuners in one file, and each unit has its own list of ECU records. Here's the portion I was interested in.
 
-- Unit profiles and their nineteen-byte identities.
-- The KTuner serial and FTDI chip identifier.
-- VIN, ECU type, part number and software identifier.
-- Calibration and pairing state.
-- Encrypted registration name, email, password and MachineID.
+| Key | Contents |
+| --- | --- |
+| `PRP` | Cached registration MachineID |
+| `PRT`, `PR1`, `PR2` | Encrypted email, password and name, respectively |
+| `PKacs[]` | Unit profiles |
+| `PKacs[].PisA` | 11-character serial followed by the 8-character hex FTDI ID |
+| `PKacs[].OE[]` | ECU records for that unit |
+| `OE[].Oe1` | VIN |
+| `OE[].Oe2` | ECU type |
+| `OE[].Oe3` | Part number |
+| `OE[].Oe4` | Software identifier |
+| `OE[].Oe6` | Calibration value |
 
-Several unit-profile values use another reversible byte transform:
+I figured once I had the XML I could just search for my VIN. Nope. The profile fields were base64 encoded and the decoded bytes still looked like garbage. The registration fields use `FEncrypt` with the cached MachineID. The unit and ECU strings use a separate additive transform.
 
-```text
-cipher[i] = plain[i] + length * (i + 1) + delta[i % 4]  (mod 256)
-```
+## Following SuperSock
 
-We can recover this transform without already knowing the VIN. KTuner serials, FTDI identifiers and VINs all have predictable lengths and character sets, while the ECU fields should be printable ASCII. Testing the possible length terms against those constraints leaves a single consistent transform for the recovered profiles.
+I worked backwards from the message KTuner displays after a successful unlock. This led me to `SuperSock`, which handles the TCP connection, and `KTuner.Commit`, which talks to the unit over USB.
 
-The registration fields use `FEncrypt` with the cached MachineID as the password. One important detail is that this is the MachineID saved when the account was registered, not necessarily the freshly calculated MachineID of whatever PC is currently running KTuner.
+`SuperSock` fetches an address from `/gaddress` and opens a TCP connection. The traffic uses a custom feedback cipher with a hardcoded eight-byte key. Each byte depends on the previous ciphertext byte, so a single corrupted byte affects two bytes of plaintext. The USB protocol uses the same type of cipher with separate keys.
 
-## Software Unlock Sequence
+For each byte, KTuner XORs the plaintext with the previous ciphertext byte. It then goes through the key one byte at a time, alternating between addition and XOR. To decrypt, we work backwards through the key, subtracting where KTuner added, then XOR with the previous ciphertext byte.
 
-Next, I wanted to figure out what actually happens when you click "Unlock Unit from ECU." Working backward from the success message leads to three main pieces:
-
-- `SuperSock`, which handles the server exchange.
-- `KTuner.Commit`, which handles the device operation over USB.
-- A worker that reads the device again and verifies the result.
-
-```text
-Unlock button
-  -> authenticate the cached registration
-  -> submit the unit and current ECU profile
-  -> parse the returned unit record
-  -> when exactly one ECU record is accepted, call KTuner.Commit(True)
-  -> query the device again and verify that pairing was erased
-```
-
-The important part here is that a successful server response does not produce the final success message. The desktop reads the unit again and checks that its pairing/calibration value was actually erased.
-
-### Following SuperSock
-
-`SuperSock` starts by fetching `http://www.HRTuning.com/gaddress`. The response contains an ASCII-hex encoded address, which the client decodes before connecting to the active service.
-
-The traffic is encrypted, but it doesn't use TLS or AES. Instead, it uses another custom feedback cipher with a hardcoded eight-byte key and initial feedback byte. For each plaintext byte, it first XORs the byte with the previous ciphertext byte. Then, it runs eight alternating operations: add the even-indexed key bytes and XOR the odd-indexed ones. Decryption does the same thing in reverse.
-
-More formally, if `p[i]` is the current plaintext byte, `prev` is the previous ciphertext byte and `k[0..7]` is the key:
+One thing that threw me off was a 128-byte encrypted response to the login request. How much data does the server need to send back to tell us we logged in?
 
 ```text
-x = p[i] XOR prev
+TCP frame
+  Header | Length | Encrypted data
 
-for j = 0..7:
-    if j is even: x = (x + k[j]) mod 256
-    if j is odd:  x = x XOR k[j]
+Decrypted data
+  Random prefix | Marker | Padding | Message | Random tail
 
-c[i] = x
-prev = c[i]
+Login response
+  Family | Opcode | Status
 ```
 
-To decrypt, we walk those eight key operations backward, subtract at the even positions, XOR at the odd positions, and finally XOR with the previous ciphertext byte. This also means a damaged ciphertext byte corrupts itself and the next plaintext byte, but not the rest of the message.
+Three bytes. The length in the header includes the encrypted envelope. There's also a plaintext response format where the message starts right after the header.
 
-There are two layers here: the frame we see on the wire and the actual message inside it. The encrypted envelope contains a random prefix, an internal marker, the logical message body and a random tail. After decrypting it, the receiver checks the marker and skips the prefix to get to the real message. The code also supports an unencrypted response frame.
+### Which MachineID?
 
-Without including the actual marker bytes, the framing looks like this:
+`SuperSock.Update` sends the cached registration fields from the plist. They're Xojo PStrings, meaning the first byte tells us how many bytes to read for the string. For example, `ABC` takes up four bytes including the length.
 
-```text
-encrypted request  = ENC_FRAME | REQUEST_KIND | be16(ciphertext_size + header) | ciphertext
-encrypted response = ENC_FRAME | be16(ciphertext_size + header) | ciphertext
-plaintext response = RAW_FRAME | be16(body_size + header) | logical_body
+The next request includes the unit identity, the current ECU profile and a freshly calculated MachineID. KTuner generates an eight-byte `StoreKey` for the unit and ECU fields and uses it again to read the returned records.
 
-decrypt(ciphertext) = random_prefix | INNER_MARKER | random_padding |
-                      logical_body | random_tail
-```
+| Request | MachineID |
+| --- | --- |
+| Account authentication | Cached registration ID from `PRP` |
+| Unit and ECU lookup | Current PC's MachineID |
 
-One thing that originally confused me was the length field: it describes the entire encrypted envelope, not the logical message inside it. So, a three-byte response can appear as more than a hundred bytes on the wire because almost everything after decryption is random padding.
-
-Once we strip off the framing, each logical response starts with a family byte, an opcode and a status byte. If authentication succeeds, the desktop sends the unit request next.
-
-```mermaid
-sequenceDiagram
-    participant Desktop
-    participant Bootstrap as /gaddress
-    participant Service as KTuner service
-    participant Unit as KTuner V1.2
-
-    Desktop->>Bootstrap: Resolve current service address
-    Bootstrap-->>Desktop: ASCII-hex encoded address
-    Desktop->>Service: Encrypted authentication request
-    Service-->>Desktop: Authentication result
-    Desktop->>Service: Encrypted unit and ECU profile
-    Service-->>Desktop: Unit record and authorization result
-    Desktop->>Unit: Begin the device-local commit flow
-    Unit-->>Desktop: Updated pairing state
-```
-
-The authentication body contains the cached encrypted email, password and name, followed by a transformed copy of the cached registration MachineID. Strings use Xojo's `PString` format, which is just a one-byte length followed by that many bytes of data.
-
-If `P(x) = u8(len(x)) || x` and `F(x, k)` means the application-level `FEncrypt` transform, the authentication body looks like this after removing the outer envelope:
-
-```text
-AUTH_OPCODE | VERSION |
-P(encrypted_email) |
-P(encrypted_password) |
-P(encrypted_name) |
-P(F(cached_registration_machine_id, encrypted_email)) |
-u32le(client_version)
-```
-
-The logical reply is only three bytes: a response-family byte, the matching opcode and a status byte. Everything else we see on the wire comes from the encrypted envelope and its random padding.
-
-The next request introduces an eight-byte value called `StoreKey`. This is a new random key generated for each request, and it has nothing to do with the USB session key we'll see later. The request wraps `StoreKey` with a fixed application password, then uses it to encrypt the unit identity, VIN and ECU fields. The server uses the same `StoreKey` for the unit records in its response.
-
-```text
-UNIT_OPCODE |
-F(StoreKey, STORE_KEY_PASSWORD) |
-P(F(current_machine_id, MACHINE_ID_PASSWORD)) |
-P(F(unit_identity, StoreKey)) |
-P(F(vin, StoreKey)) |
-P(F(ecu_type, StoreKey)) |
-P(F(part_number, StoreKey)) |
-P(F(software_identifier, StoreKey)) |
-P(F(reserved, StoreKey)) |
-u32le(calibration)
-```
-
-At this point, we have three completely separate things called a “key,” which can get confusing:
-
-| Value | Lifetime | Purpose |
-| --- | --- | --- |
-| Network key | Fixed in the desktop | Protects the outer TCP envelope |
-| StoreKey | Random per request | Protects fields inside one unit request/reply |
-| USB SessionKey | Random per connection | Protects commands sent to the physical unit |
-
-Recovering one of these does not automatically decrypt the other two layers.
-
-The response contains an account/unit record followed by zero or more stored ECU profiles. During an unlock, a successful response containing exactly one ECU record causes the desktop to call `KTuner.Commit(True)`.
+I couldn't tell from the exchange whether the server requires both IDs to match. What I could tell was that a successful reply with one ECU record led to `KTuner.Commit(True)`.
 
 ## Hardware Unlock Sequence
 
-Now that we understand the server side, we can move onto what gets sent to the physical unit. The USB side has four stages: establish a session key, read the current and stored state, send the commit, and then read the state again to verify it worked.
+Once you've flashed the car back to stock, you have 30 seconds after connecting to click **Unlock Unit from ECU**. You need internet access and the unit plugged into the car with the ignition on and the engine off. [KTuner V1.2 instructions](https://www.ktuner.com/KTunerHelp/v1_2_locking_to_unlocking_from_an_ecu.htm)
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant PC as Desktop
+    participant Server as KTuner server
     participant KT as KTuner V1.2
     participant ECU as Connected ECU
 
@@ -274,7 +207,10 @@ sequenceDiagram
     KT-->>PC: New session key and challenge proof
     PC->>KT: Read current ECU and saved pairing
     KT-->>PC: Encrypted current and paired profiles
-    Note over PC: Complete the server exchange
+    PC->>Server: Authenticate account
+    Server-->>PC: Login result
+    PC->>Server: Submit unit and ECU profile
+    Server-->>PC: One ECU record
     PC->>KT: Encrypted unlock commit
     KT->>ECU: Read current ECU identity
     ECU-->>KT: VIN, ECU type and part number
@@ -291,13 +227,7 @@ sequenceDiagram
 
 ### Session Establishment
 
-First, the desktop needs an eight-byte `UnitKey`. It starts with a hardcoded key template and mixes in the FTDI chip identifier from inside the KTuner. The firmware reconstructs the same personalized key from a provisioned EEPROM record during startup. This is device-specific and has nothing to do with the PC MachineID used by the server protocol.
-
-The derivation is pretty simple: start with the fixed eight-byte template and replace every other byte with the four little-endian FTDI identifier bytes. The remaining bytes stay constant. So, this is more personalization than key derivation; the template and chip identifier are enough to recreate the `UnitKey`.
-
-The desktop encrypts a random challenge with the `UnitKey`. The unit replies with a new random `SessionKey` and an echo of part of that challenge. If the echo matches, both sides must have derived the same `UnitKey`. The new `SessionKey` is then used for the rest of the USB connection.
-
-The cipher itself is the same general feedback construction used by the network protocol, except with a different base key and different initial feedback values for each operation. These values are hardcoded and aren't sent as part of the packet.
+The desktop and unit start with a device-specific key tied to the FTDI chip. The desktop sends a random challenge and the unit sends back a session key along with part of the challenge. Once the desktop verifies the reply, it uses that session key for the rest of the USB connection.
 
 ### Reading Unit Information
 
@@ -308,73 +238,23 @@ Next, the desktop asks for the current ECU information and the pairing informati
 | Current | ECU type, VIN, part number, software identifier and calibration value read from the attached ECU |
 | Pairing | The unit's stored pairing information, including VIN and calibration value |
 
-There is also a final unencrypted flags byte which describes the layout. Before building the server request, the desktop compares the expected VIN against both the live ECU and the pairing saved on the unit.
-
-At the transport layer, each USB request contains a fixed frame marker, a little-endian body length and a command body. Without using the actual marker or opcode values, the layout is:
-
-```text
-request  = FRAME_MAGIC | u16le(body_length) | opcode | encrypted_payload
-response = response_opcode | u16le(body_length) | response_payload
-```
-
-The current-ECU and saved-pairing blocks restart the cipher independently with different initial feedback values. If we treat them as one continuous ciphertext, the first block decrypts correctly and the second turns into garbage. That was a useful clue when reconstructing the parser.
+The two blocks are encrypted separately. If you read them as one continuous stream, the first block looks fine and the second starts off with garbage. A flags byte at the end describes the layout.
 
 ### Commit and Verification
 
-Finally, the desktop sends the commit. Its body contains some random bytes, a fixed validation marker and a selector for either pairing or unpairing, all encrypted with the current USB `SessionKey`. For an unpair request, the firmware reads the attached ECU again and compares its VIN, ECU type and part number against the saved pairing.
+Here's where I expected to see some sort of authorization token from the server. The commit carries neither a server token nor a PC MachineID. The firmware reads the ECU again and compares its identity against the saved pairing.
 
-Only a matching ECU reaches `ClearPairing`. This function erases the saved calibration, VIN, software identifier, part number, ECU type and a few related status markers. It also clears any occupied tune metadata and tries to remove the associated flash files. Interestingly, the metadata is still erased even if deleting a file fails.
+On a match, `ClearPairing` erases the saved ECU profile and tune metadata. It also tries to delete the associated files. Even if deleting a file fails, the metadata still gets cleared.
 
-One important finding is that the device command does not contain a PC MachineID or any server-issued authorization token. The two checks are completely separate: the desktop checks with the service before sending the command, while the firmware only checks whether the attached ECU matches its saved pairing.
-
-After receiving the acknowledgment, the desktop reads the pairing block one more time. If the calibration value is erased, it finally shows the unlock-success message.
-
-### Firmware-Side Control Flow
-
-The AVR handler makes a lot more sense as a simple state machine than as a wall of assembly addresses:
-
-```text
-USB dispatcher
-  -> validate frame length and command family
-  -> require an initialized provisioned key
-  -> decrypt the commit under the current SessionKey
-  -> validate the fixed marker
-  -> branch on the commit selector
-       pairing selector:
-         require an empty saved-pairing record
-         copy the live ECU identity into persistent storage
-       unpair selector:
-         refresh the live ECU identity
-         compare it with the saved VIN/type/part tuple
-         on match, call ClearPairing(0)
-  -> return a success acknowledgment
-```
-
-`ClearPairing` writes erased values across the pairing record and tune metadata, then walks the occupied tune slots and requests deletion of their associated files. Again, the function never receives a server token or the PC MachineID. Its only authorization input is whether the caller's local ECU comparison succeeded.
+The desktop reads the pairing block one more time. If the saved calibration value is erased, you finally get the success message.
 
 ### Validating With avr8js
 
 Since I no longer had a working unit, I wanted some way to verify that the decompiler output actually matched what the firmware would do. Rewriting the routine in Python and testing my own rewrite wouldn't prove much, so I used [`avr8js`](https://github.com/wokwi/avr8js) to execute the original decoded AVR instructions instead.
 
-The test harness loads the firmware, initializes SRAM and EEPROM with fake unit/ECU profiles, sets up the registers and stack expected by the target routine, and then steps the AVR until the function returns. This let me check three important cases:
+I loaded the original AVR instructions into the emulator and set up two fake ECU profiles in memory. With matching profiles, the handler reached `ClearPairing` and erased the pairing and tune metadata. With a mismatch, the saved pairing stayed intact.
 
-1. A matching live and saved ECU profile reaches `ClearPairing`.
-2. A mismatched ECU profile leaves the pairing data alone.
-3. `ClearPairing` writes erased values across the expected pairing and tune-metadata fields.
-
-All of the test data uses made-up VINs, identifiers and calibration values. This isn't the same as testing on a physical KTuner, but it does verify that our interpretation matches the instructions which would run on the device.
-
-## What the Lock Actually Is
-
-So, the lock isn't just a boolean stored on some server. It is a sequence of separate decisions:
-
-1. The desktop authenticates cached account information.
-2. The service accepts or rejects the submitted unit and ECU profile.
-3. The desktop asks the hardware to commit the operation.
-4. The firmware independently verifies the attached ECU against its saved pairing.
-5. The desktop confirms that the hardware's pairing record was erased.
-
-This explains why flashing the ECU back to stock isn't enough by itself, and why KTuner normally requires the original car to unlock the unit. The device checks the identity of the connected ECU, not just whether some server-side record says it can be unlocked. It also explains why moving to another PC isn't the main problem: the cached registration MachineID can still be used for the server exchange, but the check that actually clears the device is based on the live ECU identity.
+So, back to my Accord. I had flashed the car back to stock, which made the unlock option available. I still needed to click it while I had the car. By the time I went to sell the KTuner, the one thing it wanted to check was sitting in somebody else's driveway.
 
 ## Legal Disclaimer
 
