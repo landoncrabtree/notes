@@ -6,9 +6,12 @@ tags:
   - embedded
   - hardware-hacking
 ---
-For some background context: I previously had a Honda Accord 2.0T, which I decided to tune. For those unfamiliar with the car-modding scene, in computer science terms it is basically uploading custom firmware to the car's ECU. For the Honda platform, one of the popular tools for doing this is KTuner.
 
-I bought a KTuner, flashed the car, and that was it. Some time later, I decided to sell the car. I flashed the ECU back to stock, sold it and forgot about the KTuner. I assumed unlocking the unit would amount to checking whether the last flash was a factory calibration. It did not: the unlock process expected the unit to be connected to the original vehicle's OBD-II port. Since I no longer had the car, I was left with a unit I could not reuse or resell.
+## How I Ended Up With a Locked KTuner
+
+I used to have a Honda Accord 2.0T and decided to tune it. I bought a KTuner V1.2, which plugs into the OBD-II port and lets you flash a different calibration onto the car's engine control unit (ECU).
+
+When I sold the Accord, I flashed it back to stock. I figured that would unlock the KTuner and I could sell it separately. Turns out there's a button for that, and you need the car to use it.
 
 I reached out to KTuner and showed them proof that the ECU had been flashed back to stock. They refused to unlock the unit and said my only option was to purchase a new one. At that point, I wanted to figure out how the locking actually worked. Was it a desktop setting, something stored on a server, or enforced by the device itself? What did the unlock button actually do?
 
@@ -20,37 +23,11 @@ Fast forward a bit and I remembered there's an "Update Device" option in KTuner.
 
 I looked at KTuner 1.0.14.3 and the V1.2 firmware. I checked the network exchange against the service and ran individual firmware routines in an emulator. I never got to try a full unlock on the hardware.
 
-## Registering and Locking a Unit
+## The Binary
 
-When you first open KTuner with the unit plugged in, you can register an account. If you've already got one and you're setting up a new PC, you enter the same email and password and click **Update**. [Account Registration](https://www.ktuner.com/KTunerHelp/account_registration.htm)
+### Binary Protections
 
-Once you plug the unit into the car, KTuner asks you to add it to your account. After that, you get a second prompt asking if you want to lock it to the ECU. Both steps require internet access. I used KTuner's instructions for the prompts and followed the pairing code to see where the ECU information ends up. [V1.2 Locking and Unlocking](https://www.ktuner.com/KTunerHelp/v1_2_locking_to_unlocking_from_an_ecu.htm)
-
-```mermaid
-sequenceDiagram
-    participant PC as KTuner.exe
-    participant Server as KTuner server
-    participant Unit as V1.2
-    participant ECU
-    PC->>Server: Register or update account
-    PC->>Unit: Read unit and ECU information
-    Unit->>ECU: Read identity
-    ECU-->>Unit: VIN, ECU type and part number
-    Unit-->>PC: Unit and vehicle profiles
-    PC->>Server: Register unit
-    Server-->>PC: Registration result
-    Note over PC: User confirms ECU lock
-    PC->>Server: Request ECU pairing
-    Server-->>PC: Pairing response
-    PC->>Unit: Commit pairing
-    Note over Unit: Save ECU profile in EEPROM
-```
-
-The part I was interested in was that last step. If I'd already flashed the car back to stock, what was still saved on the KTuner?
-
-## Getting Into the Application
-
-`KTuner.exe` is a 32-bit x86 Windows application built with Xojo/REALbasic. A quick look at the binary also shows that it's packed: there are references to `Enigma Protector`, a tiny import table, and most of the 414 MB file sits outside the mapped PE image. So, the PE we see on disk is mostly a loader which unpacks the real application at runtime.
+`KTuner.exe` is a 32-bit x86 Windows application built with Xojo/REALbasic. I found references to Enigma Protector, a small import table and a pretty substantial overlay. Most of the 414 MB file sits outside the mapped PE image.
 
 The executable I analyzed was KTuner 1.0.14.3:
 
@@ -58,24 +35,17 @@ The executable I analyzed was KTuner 1.0.14.3:
 SHA-256: 19d251ee3d593ba05d6e7baafc4b7524c8cdf7ccc80c19f276079f56a41c5007
 ```
 
+### Getting the Code Into Ghidra
+
 Starting it directly under a debugger produced an anti-debugging message. However, starting it normally and attaching x32dbg after initialization worked. The actual application code lived in a large private executable allocation instead of the original PE sections, with a few other allocations holding Xojo strings, globals and embedded resources.
 
-After attaching, I ended up with four regions that were useful for analysis:
+I dumped the code, strings, globals and resources and put them into a PE at their original runtime addresses. This way, when Ghidra sees a pointer in the code dump, it actually has something to point to.
 
-| Region | Approximate captured size | Purpose |
-| --- | ---: | --- |
-| Native application code | 48 MB | Relocated Xojo methods and runtime stubs |
-| String objects | 1.6 MB | Xojo object headers followed by string data |
-| Globals and metadata | 1.2 MB | Type information, dispatch tables and global objects |
-| Embedded resources | 337 MB | Firmware, UI assets and other application data |
-
-One weird Xojo detail is that code references the string object, not the first printable character. In this build, the actual text starts 25 bytes into the object. So, if we find an interesting string, we can subtract 25 bytes and search for references to that object pointer instead. This found a lot of callers that a normal string-reference search missed.
-
-Next, I dumped those allocations and recreated their virtual layout in an analysis-only PE for Ghidra. Importing the packed executable by itself only gives us the loader, while importing the code dump by itself loses all of the references into the string, global and resource allocations. Combining them preserves those cross-references. This wasn't a runnable unpacked copy of KTuner; it was just a nicer way to analyze the process memory.
+One weird thing with Xojo is that a reference to a string points to the object header. In this build the text starts 25 bytes later. Once I accounted for that, I could follow references to the firmware update messages back to the updater.
 
 Xojo's saved-stack-pointer behavior also confused Ghidra's stack analysis. For a few functions, I made separate analysis copies and replaced the confusing stack reloads with equivalent frame-relative calculations. This made the decompiler output readable, but I still checked everything against the original instructions whenever something looked suspicious.
 
-## Embedded Updater Resources
+### Finding the Firmware
 
 Initially, I expected the updater to download firmware from some external server. Instead, it selects named resources embedded directly in the Windows executable. Each resource contains a type, flags, name length, data length, the actual data and a null-terminated name:
 
@@ -92,21 +62,25 @@ struct XojoResource {
 
 I used the lengths in the header to find the end of each resource. This gave me five firmware images.
 
-| Resource | Target | Encoded bytes | Encoded SHA-256 |
-| --- | --- | ---: | --- |
-| `KTunerF` | Older V1 path | 27,936 | `ca2ee26a3045d0aea66f0c154df1af975d26c8d1951de077bae5711639d13cd4` |
-| `KTUr1` | Older V1 path | 36,704 | `8cc9dadb0f1ebf7d9b299de5b6458acaaa56387cb2cf042ea28476fb34f91a35` |
-| `SWKTV1UPD1028` | V1.2 | 68,758 | `2d6f39357a8779dc1093e3140ad6ea38b61a772c7a5cf20c5753d90cf7f65c43` |
-| `SWKTUPD1028` | V2 | 126,326 | `fc968f2ae53cb0db743638358e79bf6931d2984159ce547609ebd694f0ddc49b` |
-| `SWBETAV2` | Alternate V2 | 126,536 | `f10d2a7a0f8788c843e8fb260911e8450bcfec1eab8af7b1b5033c7de25f898b` |
+| Resource | Target | Bytes |
+| --- | --- | ---: |
+| `KTunerF` | Older V1 path | 27,936 |
+| `KTUr1` | Older V1 path | 36,704 |
+| `SWKTV1UPD1028` | V1.2 | 68,758 |
+| `SWKTUPD1028` | V2 | 126,326 |
+| `SWBETAV2` | Alternate V2 | 126,536 |
 
-### V1 Updater
+The V1 updater runs the resource through `FDecrypt`, pads it to a 16-byte boundary and encrypts the USB transfer with AES-ECB.
 
-The older updater chooses one of two resources based on the device type and version. First, it passes the resource through the application's `FDecrypt` routine. Then, it pads the result to an AES block boundary and encrypts the USB transfer with AES-ECB. These are two separate layers: `FDecrypt` decodes the bundled resource, while AES protects the transfer to the device.
+The V1.2 and V2 updater splits the resource into 256-byte chunks and sends them over USB as-is. There’s an XOR loop in the desktop code, but the counters and increments are all zero. My guess is that the bootloader handles the decoding.
 
-The desktop's `FDecrypt` wrapper didn't actually contain the transform. Following its dispatch table at runtime eventually led to a separately mapped Xojo plugin called `EHEncrypt.dll`.
+I noticed the same blocks of data repeating 512 bytes apart. The transform uses two interleaved XOR streams, one for even offsets and one for odd offsets. Once decoded, the V1.2 image had AVR reset vectors and readable KTuner strings. I loaded it into Ghidra as AVR8 code starting at flash address zero.
 
-For every byte in the password, `FDecrypt` makes a pass over the entire file. The position `i` starts at 1 on each pass. Every third byte in a group of four uses the first password byte `p0` instead of the current byte `c`. All of the arithmetic is modulo 256.
+### FEncrypt and FDecrypt
+
+I expected to find the decryption logic in `FDecrypt` itself. Following its dispatch table at runtime eventually led to a separately mapped Xojo plugin called `EHEncrypt.dll`.
+
+For every byte in the password, `FDecrypt` makes a pass over the entire buffer. The position `i` starts at 1 on each pass. Every third byte in a group of four uses the first password byte `p0` instead of the current byte `c`. All of the arithmetic is modulo 256.
 
 ```text
 i % 4 == 1: byte -= offset + i + c
@@ -117,25 +91,76 @@ i % 4 == 0: byte += c - 3 - offset - i
 
 `FEncrypt` reverses the additions and subtractions.
 
-### V1.2 and V2 Updater
+I ended up seeing these same functions again when I started looking at the account information KTuner saves on your PC.
 
-The V1.2 and V2 updater splits the resource into 256-byte chunks and sends them over USB as-is. There’s an XOR loop in the desktop code, but the counters and increments are all zero. My guess is that the bootloader handles the decoding.
+## Registering and Locking a Unit
 
-I noticed the same blocks of data repeating 512 bytes apart. The transform uses two interleaved XOR streams, one for even offsets and one for odd offsets. Once decoded, the V1.2 image had AVR reset vectors and readable KTuner strings. I loaded it into Ghidra as AVR8 code starting at flash address zero.
+When you first open KTuner with the unit plugged in, you can register an account. If you've already got one and you're setting up a new PC, you enter the same email and password and click **Update**. [Account Registration](https://www.ktuner.com/KTunerHelp/account_registration.htm)
 
-| Resource | Decoded SHA-256 |
-| --- | --- |
-| `KTunerF` | `9fcaaa9831525ea612ef22a5857e413abfd2ac974a73fc07d0fa635413ec4384` |
-| `KTUr1` | `02f98a0f186f84fededd4d70a07b46144479cb49dd182f5265fc2e39d3eae109` |
-| `SWKTV1UPD1028` | `fef2aeb1a000368a061b60fe8a35dfc61b9b118e638eadff3b369e1aae8101e8` |
-| `SWKTUPD1028` | `e091f8440f7a2e3c0106344880d85efc5b16972c46f74b25fbb61e15b916286b` |
-| `SWBETAV2` | `2296be53d4068415978d377543148b03393e2352a06c41924d5cafa7e378c5ee` |
+Once you plug the unit into the car, KTuner asks you to add it to your account. After that, you get a second prompt asking if you want to lock it to the ECU. Both steps require internet access. I used KTuner's instructions for the prompts and followed the pairing code to see where the ECU information ends up. [V1.2 Locking and Unlocking](https://www.ktuner.com/KTunerHelp/v1_2_locking_to_unlocking_from_an_ecu.htm)
 
-## Preferences and Activation State
+### KTuner's Network Protocol
+
+I wanted to see what KTuner was sending over the network, so I started with `SuperSock`.
+
+`SuperSock` fetches an address from `/gaddress` and opens a TCP connection. The traffic uses a custom feedback cipher with a hardcoded eight-byte key. Each byte depends on the previous ciphertext byte, so a single corrupted byte affects two bytes of plaintext. The USB protocol uses the same type of cipher with separate keys.
+
+For each byte, KTuner XORs the plaintext with the previous ciphertext byte. It then goes through the key one byte at a time, alternating between addition and XOR. To decrypt, we work backwards through the key, subtracting where KTuner added, then XOR with the previous ciphertext byte.
+
+One thing that threw me off was a 128-byte encrypted response to the login request. How much data does the server need to send back to tell us we logged in?
+
+```text
+On the wire (hex)
+  PC → Server   5A | Request type (1 B) | Length (2 B) | Ciphertext
+  Server → PC   5A | 00 82                       | Ciphertext (128 B)
+
+Inside that 128-byte reply
+  Random (3 B) | 5A | Random (33 B) | Login result (3 B) | Random (88 B)
+                                      Family | Opcode | Status
+
+Plaintext response
+  Server → PC   5B | Length (2 B) | Message
+```
+
+Three bytes. The first `5A` tells us the frame is encrypted. The second one is a marker KTuner checks after decryption. The length is big endian and counts everything after the first byte, so `00 82` is 130 bytes including the two bytes we just read.
+
+The HTTP lookup is plaintext. Once KTuner switches to its own TCP protocol, the requests I saw used `5A`. The reply handler also accepts `5B` and reads the message directly after the length.
+
+### Registering the Unit
+
+Here's how I pieced together the registration process from KTuner's instructions and the code.
+
+```mermaid
+sequenceDiagram
+    participant PC as KTuner.exe
+    participant Lookup as /gaddress
+    participant Server as KTuner server
+    participant Unit as V1.2
+    participant ECU
+    PC->>Lookup: HTTP GET /gaddress
+    Lookup-->>PC: Address encoded as ASCII hex
+    PC->>Server: 5A · type · length · encrypted account request
+    Server-->>PC: Frame · length · account result
+    PC->>Unit: USB · marker · length · read unit info
+    Unit->>ECU: Read identity
+    ECU-->>Unit: VIN, ECU type and part number
+    Unit-->>PC: Unit and vehicle profiles
+    PC->>Server: 5A · type · length · encrypted unit registration
+    Server-->>PC: Frame · length · registration result
+    Note over PC: User confirms ECU lock
+    PC->>Server: 5A · type · length · encrypted pairing request
+    Server-->>PC: Frame · length · pairing response
+    PC->>Unit: USB · marker · length · commit pairing
+    Note over Unit: Save ECU profile in EEPROM
+```
+
+## KTuner Prefs.plist
 
 At this point, I had another problem: after selling the car and breaking the hardware, I no longer remembered the ECU or KTuner serial numbers. Fortunately, I still had an old `%APPDATA%\KTuner Prefs.plist` file from the PC I originally used with the unit.
 
 Despite the `.plist` extension, this isn't a normal XML property list. The file starts with a short encrypted header followed by an encrypted XML document. Both layers use the same `FDecrypt` routine from earlier, just with different fixed passwords.
+
+### Plist Schema
 
 Most of the plist is stuff like gauge settings. The interesting part is that you can have multiple KTuners in one file, and each unit has its own list of ECU records. Here's the portion I was interested in.
 
@@ -152,40 +177,25 @@ Most of the plist is stuff like gauge settings. The interesting part is that you
 | `OE[].Oe4` | Software identifier |
 | `OE[].Oe6` | Calibration value |
 
-I figured once I had the XML I could just search for my VIN. Nope. The profile fields were base64 encoded and the decoded bytes still looked like garbage. The registration fields use `FEncrypt` with the cached MachineID. The unit and ECU strings use a separate additive transform.
+### What's Encrypted?
 
-## Following SuperSock
+I figured once I had the XML I could just search for my VIN. Nope. The unit and ECU strings are base64 encoded, and even after decoding them I was still looking at garbage. There's a second transform on those fields which adds a value based on the byte position and string length.
+
+The account fields work differently. KTuner uses the MachineID saved in `PRP` as the password for `FEncrypt` on the email, password and name. So, what happens if you move to a new PC?
+
+## Unlocking the Unit
+
+Once you've flashed the car back to stock, you have 30 seconds after connecting to click **Unlock Unit from ECU**. You need internet access and the unit plugged into the car with the ignition on and the engine off. [KTuner V1.2 instructions](https://www.ktuner.com/KTunerHelp/v1_2_locking_to_unlocking_from_an_ecu.htm)
 
 I worked backwards from the message KTuner displays after a successful unlock. This led me to `SuperSock`, which handles the TCP connection, and `KTuner.Commit`, which talks to the unit over USB.
 
-`SuperSock` fetches an address from `/gaddress` and opens a TCP connection. The traffic uses a custom feedback cipher with a hardcoded eight-byte key. Each byte depends on the previous ciphertext byte, so a single corrupted byte affects two bytes of plaintext. The USB protocol uses the same type of cipher with separate keys.
-
-For each byte, KTuner XORs the plaintext with the previous ciphertext byte. It then goes through the key one byte at a time, alternating between addition and XOR. To decrypt, we work backwards through the key, subtracting where KTuner added, then XOR with the previous ciphertext byte.
-
-One thing that threw me off was a 128-byte encrypted response to the login request. How much data does the server need to send back to tell us we logged in?
-
-```text
-On the wire
-  PC → Server   5A | Request type | Length (2 B) | Ciphertext
-  Server → PC   5A | 00 82                       | Ciphertext (128 B)
-
-Inside that 128-byte reply
-  Random (3 B) | 5A | Random (33 B) | Login result (3 B) | Random (88 B)
-                                      Family | Opcode | Status
-
-Plaintext response
-  Server → PC   5B | Length (2 B) | Message
-```
-
-Three bytes. The first `5A` tells us the frame is encrypted. The second one is a marker KTuner checks after decryption. The length is big endian and counts everything after the first byte, so `00 82` is 130 bytes including the two bytes we just read.
-
-### Which MachineID?
+### What Gets Sent to the Server?
 
 `SuperSock.Update` sends the cached registration fields from the plist. Xojo calls these PStrings. For example, `ABC` is `03 41 42 43`. The first byte tells us to read three more.
 
 The next request includes the unit identity, the current ECU profile and a freshly calculated MachineID. KTuner generates an eight-byte `StoreKey` for the unit and ECU fields and uses it again to read the returned records.
 
-Here's how those two requests break down once we get to the message inside the frame. Each bracketed field is a PString.
+Each field in brackets is a PString.
 
 ```text
 Account
@@ -207,23 +217,20 @@ For each ECU record
   [VIN] | [ECU type] | [Part number] | [Software] | [Reserved] | Calibration (4 B)
 ```
 
-The record count is what I was looking for. KTuner uses it to decide whether to go ahead with the USB command.
-
 | Request | MachineID |
 | --- | --- |
 | Account authentication | Cached registration ID from `PRP` |
 | Unit and ECU lookup | Current PC's MachineID |
 
-I couldn't tell from the exchange whether the server requires both IDs to match. What I could tell was that a successful reply with one ECU record led to `KTuner.Commit(True)`.
+I wanted to see if the server cared about the difference, so I tried sending a different MachineID in the unit request. The server accepted it. In the desktop code, a successful reply with exactly one ECU record gets us to `KTuner.Commit(True)`.
 
-## Hardware Unlock Sequence
-
-Once you've flashed the car back to stock, you have 30 seconds after connecting to click **Unlock Unit from ECU**. You need internet access and the unit plugged into the car with the ignition on and the engine off. [KTuner V1.2 instructions](https://www.ktuner.com/KTunerHelp/v1_2_locking_to_unlocking_from_an_ecu.htm)
+### From the Desktop to the ECU
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant PC as Desktop
+    participant Lookup as /gaddress
     participant Server as KTuner server
     participant KT as KTuner V1.2
     participant ECU as Connected ECU
@@ -231,13 +238,15 @@ sequenceDiagram
     Note over KT: Load provisioned device key at startup
     PC->>KT: Session challenge
     KT-->>PC: New session key and challenge proof
-    PC->>KT: Read current ECU and saved pairing
-    KT-->>PC: Encrypted current and paired profiles
-    PC->>Server: Authenticate account
-    Server-->>PC: Login result
-    PC->>Server: Submit unit and ECU profile
-    Server-->>PC: One ECU record
-    PC->>KT: Encrypted unlock commit
+    PC->>KT: USB · marker · length · read unit info
+    KT-->>PC: USB · type · length · current · pairing · flags
+    PC->>Lookup: HTTP GET /gaddress
+    Lookup-->>PC: Server address
+    PC->>Server: 5A · type · length · encrypted login
+    Server-->>PC: 5A · length · encrypted login result
+    PC->>Server: 5A · type · length · encrypted unit request
+    Server-->>PC: 5A · length · encrypted unit reply
+    PC->>KT: USB · marker · length · encrypted commit
     KT->>ECU: Read current ECU identity
     ECU-->>KT: VIN, ECU type and part number
 
@@ -286,6 +295,12 @@ The desktop reads the pairing block one more time. If the saved calibration valu
 Since I no longer had a working unit, I wanted some way to verify that the decompiler output actually matched what the firmware would do. Rewriting the routine in Python and testing my own rewrite wouldn't prove much, so I used [`avr8js`](https://github.com/wokwi/avr8js) to execute the original decoded AVR instructions instead.
 
 I loaded the original AVR instructions into the emulator and set up two fake ECU profiles in memory. With matching profiles, the handler reached `ClearPairing` and erased the pairing and tune metadata. With a mismatch, the saved pairing stayed intact.
+
+## What Do You Actually Need to Unlock It?
+
+So, what do you need? An account the server accepts, an internet connection and the KTuner plugged into the original car after flashing it back to stock.
+
+The server returns a record of the unit and its paired ECU. My guess is that the server-side unlock frees up the unit for registration again. I didn't test that part. What I could verify was that the KTuner keeps its own copy of the pairing in EEPROM. The firmware clears it after checking the connected ECU.
 
 So, back to my Accord. I had flashed the car back to stock, which made the unlock option available. I still needed to click it while I had the car. By the time I went to sell the KTuner, the one thing it wanted to check was sitting in somebody else's driveway.
 
