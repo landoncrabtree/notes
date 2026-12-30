@@ -1,6 +1,8 @@
 ---
 title: Hacking the TP-LINK Tapo C100 Camera
 draft: false
+aliases:
+  - notes/embedded/hacking-the-tp-link-tapo-c100-camera
 tags:
   - reverse-engineering
   - embedded
