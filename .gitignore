@@ -15,3 +15,5 @@ content/private/
 .smart-env
 .smart-chats
 .system-prompts
+quartz/cli/tui/dist/
+.turbo/

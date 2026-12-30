@@ -1,8 +1,13 @@
 ---
 title: UnlistedPages
+description: Hides pages from navigation and indexes while still publishing them.
 tags:
   - plugin/transformer
 image:
+new-in-v5: true
+repository: "[quartz-community/unlisted-pages](https://github.com/quartz-community/unlisted-pages)"
+enabled: true
+required: false
 ---
 
 Zero-config transformer that makes `unlisted: true` in a page's frontmatter a first-class way to opt out of every listing surface on your site. The page is still emitted as HTML and remains accessible by direct URL, but is absent from `contentIndex.json`, RSS, sitemap, graph, explorer, search, backlinks, recent notes, folder listings, and tag listings.
@@ -43,7 +48,7 @@ In every case, the page's HTML is still emitted and accessible by direct URL.
 Zero options. Just enable it.
 
 ```yaml title="quartz.config.yaml"
-- source: github:quartz-community/unlisted-pages
+- source: "@quartz-community/unlisted-pages"
   enabled: true
 ```
 
@@ -60,4 +65,4 @@ The [[EncryptedPages]] plugin also sets `file.data.unlisted` when its `unlistWhe
 - Category: Transformer
 - Function name: `ExternalPlugin.UnlistedPages()`.
 - Source: [`quartz-community/unlisted-pages`](https://github.com/quartz-community/unlisted-pages)
-- Install: `npx quartz plugin add github:quartz-community/unlisted-pages`
+- Install: `npx quartz plugin add @quartz-community/unlisted-pages` (included in the default configuration)
