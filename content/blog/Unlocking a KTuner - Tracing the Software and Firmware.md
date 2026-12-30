@@ -165,6 +165,19 @@ The length is a two-byte big-endian integer. Start counting immediately **after*
 
 Each row is 32 bits wide. The last field continues past the end of the diagram.
 
+### What's Inside the Ciphertext?
+
+Before encrypting a request, KTuner wraps the message in a bunch of random bytes. We get the same layout when we decrypt a reply. The offsets here start at the first byte of the decrypted buffer.
+
+| Offset | Size | Contents |
+| --- | ---: | --- |
+| 0–2 | 3 B | Random bytes |
+| 3 | 1 B | Inner `5A` marker |
+| 4–36 | 33 B | Random padding |
+| 37 onward | Varies | Message followed by random padding |
+
+So, there's a `5A` at the start of the frame and another one inside the encrypted data. KTuner checks the inner marker and starts reading the message at offset 37. How much it reads depends on the message. For a plaintext `5B` reply, KTuner reads the message directly after the length field.
+
 ### A Login Exchange
 
 Here's what I saw when KTuner logged in.
@@ -206,19 +219,7 @@ The request starts with `5A 02 00 B4`. Reading `00 B4` in big endian gives us 18
 
 The reply starts with `5A 00 82`. That's 130 bytes after `5A`, or 131 bytes total. There's no request type in the reply, so the header is three bytes long. That leaves `131 - 3 = 128` bytes of ciphertext.
 
-**What's inside the ciphertext?**
-
-KTuner leaves the three header bytes alone and decrypts the remaining 128 bytes. We get 128 bytes back. Here's how those bytes break down, starting at offset zero in the decrypted buffer.
-
-| Offset | Size | Contents |
-| --- | ---: | --- |
-| 0–2 | 3 B | Random bytes |
-| 3 | 1 B | Inner `5A` marker |
-| 4–36 | 33 B | Random padding |
-| 37–39 | 3 B | Login result |
-| 40–127 | 88 B | Random padding |
-
-So, there are two `5A` bytes. We see the first one on the wire. We only see the second one after decrypting the ciphertext. KTuner checks that second marker and skips to offset 37 to read the login result. Out of 128 bytes, the actual reply is three bytes long. One byte each for the response family, opcode and status.
+How much of that reply does KTuner actually use? Once we decrypt those 128 bytes, the login result starts at offset 37 and takes up three bytes. One byte each for the response family, opcode and status. That leaves `128 - 37 - 3 = 88` bytes of random padding at the end.
 
 ### Encrypting the Traffic
 
