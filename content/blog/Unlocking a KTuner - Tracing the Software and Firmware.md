@@ -109,7 +109,56 @@ For each byte, KTuner XORs the plaintext with the previous ciphertext byte. It t
 
 Here's what the login exchange looked like in my capture. The third diagram shows the other reply format I found in `SuperSock`.
 
-![[ktuner-frames.png]]
+**Login request**
+
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 32
+    bitWidth: 26
+    rowHeight: 48
+---
+packet-beta
+0-7: "5A (1 B)"
+8-15: "Type 02 (1 B)"
+16-31: "Length 00 B4 (2 B)"
+32-63: "Ciphertext (177 B) …"
+```
+
+**Login reply**
+
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 32
+    bitWidth: 26
+    rowHeight: 48
+---
+packet-beta
+0-7: "5A (1 B)"
+8-23: "Length 00 82 (2 B)"
+24-31: "Ciphertext (128 B) …"
+```
+
+**Plaintext reply**
+
+```mermaid
+---
+config:
+  packet:
+    bitsPerRow: 32
+    bitWidth: 26
+    rowHeight: 48
+---
+packet-beta
+0-7: "5B (1 B)"
+8-23: "Length (2 B)"
+24-31: "Message …"
+```
+
+Each row is 32 bits wide. The diagrams show where the payload starts. For the two replies, that's byte 3. The plaintext message takes up `length - 2` bytes.
 
 The length is big endian and counts everything after the first byte. So, for the request we have `0xB4 - 3 = 177` bytes of ciphertext. The reply skips the request type, so we get `0x82 - 2 = 128` bytes.
 
