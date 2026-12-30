@@ -154,7 +154,14 @@ packet-beta
 24-31: "Message …"
 ```
 
-The first byte tells us which format we're looking at. `5A` is encrypted and `5B` is plaintext. Only requests have a request type. The two-byte length is big endian and counts everything after the first byte. So, for a request we subtract 3 to get the ciphertext size. For either response we subtract 2.
+The first byte tells us which format we're looking at. `5A` is encrypted and `5B` is plaintext. The next thing I wanted to figure out was what KTuner actually counts in the length field.
+
+The length is a two-byte big-endian integer. Start counting immediately **after** the first `5A` or `5B` and stop at the end of the frame. That count includes the two length bytes themselves. So, the entire frame takes up `length + 1` bytes.
+
+| Frame | Bytes counted by the length field | Payload size |
+| --- | --- | --- |
+| Request | 1 byte for the request type + 2 bytes for the length + ciphertext | `length - 3` |
+| Response | 2 bytes for the length + ciphertext or plaintext | `length - 2` |
 
 Each row is 32 bits wide. The last field continues past the end of the diagram.
 
@@ -195,16 +202,23 @@ packet-beta
 24-31: "Ciphertext (128 B) …"
 ```
 
-For the request we have `0xB4 - 3 = 177` bytes of ciphertext. The reply skips the request type, so we get `0x82 - 2 = 128` bytes.
+The request starts with `5A 02 00 B4`. Reading `00 B4` in big endian gives us 180. Add the first `5A` and we have 181 bytes total. We can now subtract the entire four-byte header and get `181 - 4 = 177` bytes of ciphertext.
 
-How much data does the server need to send back to tell us we logged in? Once we decrypt the reply, we get this.
+The reply starts with `5A 00 82`. That's 130 bytes after `5A`, or 131 bytes total. There's no request type in the reply, so the header is three bytes long. That leaves `131 - 3 = 128` bytes of ciphertext.
 
-```text
-Random (3 B) | 5A | Random (33 B) | Login result (3 B) | Random (88 B)
-                                    Family | Opcode | Status
-```
+**What's inside the ciphertext?**
 
-Three bytes. KTuner checks the second `5A` and skips ahead to byte 37 of the decrypted data to read the result.
+KTuner leaves the three header bytes alone and decrypts the remaining 128 bytes. We get 128 bytes back. Here's how those bytes break down, starting at offset zero in the decrypted buffer.
+
+| Offset | Size | Contents |
+| --- | ---: | --- |
+| 0–2 | 3 B | Random bytes |
+| 3 | 1 B | Inner `5A` marker |
+| 4–36 | 33 B | Random padding |
+| 37–39 | 3 B | Login result |
+| 40–127 | 88 B | Random padding |
+
+So, there are two `5A` bytes. We see the first one on the wire. We only see the second one after decrypting the ciphertext. KTuner checks that second marker and skips to offset 37 to read the login result. Out of 128 bytes, the actual reply is three bytes long. One byte each for the response family, opcode and status.
 
 ### Encrypting the Traffic
 
